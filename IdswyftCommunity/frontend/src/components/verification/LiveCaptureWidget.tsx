@@ -45,25 +45,29 @@ export const LiveCaptureWidget: React.FC<LiveCaptureWidgetProps> = ({
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [captureAttempts, setCaptureAttempts] = useState(0);
-  const [useFallbackCapture, setUseFallbackCapture] = useState(false);
+  const [useFallbackCapture] = useState(false);
 
-  // OpenCV init
+  // OpenCV init (only needed if legacy fallback capture is enabled)
   useEffect(() => {
     mountedRef.current = true;
-    const check = () => {
-      if (!mountedRef.current) return;
-      if (window.cv && window.cv.Mat) {
-        setOpencvReady(true);
-      } else {
-        setTimeout(check, 150);
-      }
-    };
-    check();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (useFallbackCapture) {
+      const check = () => {
+        if (!mountedRef.current) return;
+        if (window.cv && window.cv.Mat) {
+          setOpencvReady(true);
+        } else {
+          timer = setTimeout(check, 150);
+        }
+      };
+      check();
+    }
     return () => {
       mountedRef.current = false;
+      if (timer) clearTimeout(timer);
       cleanup();
     };
-  }, []);
+  }, [useFallbackCapture]);
 
   const cleanup = () => {
     if (animationRef.current) { cancelAnimationFrame(animationRef.current); animationRef.current = null; }
@@ -300,6 +304,7 @@ export const LiveCaptureWidget: React.FC<LiveCaptureWidgetProps> = ({
   // Handle active liveness completion
   const handleActiveLivenessComplete = useCallback(async (blob: Blob, metadata: LivenessMetadata) => {
     setLoading(true);
+    setError('');
     try {
       const formData = new FormData();
       formData.append('selfie', blob, 'selfie.jpg');
@@ -307,14 +312,14 @@ export const LiveCaptureWidget: React.FC<LiveCaptureWidgetProps> = ({
 
       const res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/live-capture`, {
         method: 'POST',
-        headers: authHeader,
+        headers: sessionToken ? { 'X-Session-Token': sessionToken } : { 'X-API-Key': apiKey },
         body: formData,
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(45000),
       });
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ message: 'Live capture failed' }));
-        throw new Error(err.message || 'Live capture failed');
+        const err = await res.json().catch(() => ({ message: 'Xác minh liveness thất bại trên máy chủ.' }));
+        throw new Error(err.message || err.rejection_detail || 'Xác minh liveness thất bại trên máy chủ.');
       }
 
       cleanup();
@@ -322,13 +327,14 @@ export const LiveCaptureWidget: React.FC<LiveCaptureWidgetProps> = ({
       onComplete();
     } catch (err: any) {
       if (mountedRef.current) {
-        setError(err.message || 'Liveness verification failed');
-        onError?.(err.message || 'Liveness verification failed');
+        const msg = err?.message || 'Không thể xác minh sinh trắc học với máy chủ. Vui lòng thử lại.';
+        setError(msg);
+        onError?.(msg);
       }
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [apiKey, verificationId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [apiKey, sessionToken, verificationId, onComplete, onError]);
 
   // ── Render ──
 
@@ -336,27 +342,29 @@ export const LiveCaptureWidget: React.FC<LiveCaptureWidgetProps> = ({
     return (
       <div className="text-center py-6">
         <div className="badge-success" style={{ margin: '0 auto 16px', display: 'inline-flex', padding: '8px 16px', fontFamily: 'var(--mono)', fontSize: 12, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-          CAPTURED
+          ĐÃ GỬI
         </div>
-        <h3 className="text-lg font-semibold" style={{ color: 'var(--ink)' }}>Photo Captured</h3>
-        <p className="text-sm mt-1" style={{ color: 'var(--mid)' }}>Processing your verification...</p>
+        <h3 className="text-lg font-semibold" style={{ color: 'var(--ink)' }}>Đang tổng hợp kết quả</h3>
+        <p className="text-sm mt-1" style={{ color: 'var(--mid)' }}>Đang chờ máy chủ xác nhận sinh trắc học...</p>
         <div className="loading-spinner-glass mx-auto mt-4" />
       </div>
     );
   }
 
-  // Primary path: Active Liveness
+  // Primary path: Active Liveness (never silently falls back to static photo capture)
   if (!useFallbackCapture) {
     return (
       <div className="space-y-4">
         <div className="text-center">
-          <h2 className="text-xl font-semibold mb-1" style={{ color: 'var(--ink)' }}>Live Photo Capture</h2>
-          <p className="text-sm" style={{ color: 'var(--mid)' }}>Follow the on-screen instructions to verify your identity</p>
+          <h2 className="text-xl font-semibold mb-1" style={{ color: 'var(--ink)' }}>Xác minh người thật (Active Liveness)</h2>
+          <p className="text-sm" style={{ color: 'var(--mid)' }}>Làm theo hướng dẫn trên màn hình để xác nhận bạn là người thật</p>
         </div>
         <ActiveLivenessCapture
           onComplete={handleActiveLivenessComplete}
-          onCancel={() => onError?.('Live capture cancelled')}
-          onFallback={() => setUseFallbackCapture(true)}
+          onCancel={() => onError?.('Đã hủy xác minh khuôn mặt.')}
+          isProcessing={loading}
+          serverError={error || null}
+          onClearServerError={() => setError('')}
         />
       </div>
     );

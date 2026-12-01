@@ -4,6 +4,9 @@ import { API_BASE_URL } from '../../config/api';
 import { sanitizeRedirectUrl } from '../../utils/redirect';
 import { ContinueOnPhone } from '../ContinueOnPhone';
 import { LiveCaptureWidget } from './LiveCaptureWidget';
+import { DualDocumentUpload } from './DualDocumentUpload';
+import IDCameraCapture from '../IDCameraCapture';
+import { validateDocumentImageFile } from '../../utils/documentImageValidator';
 
 export interface VerificationProps {
   apiKey: string;
@@ -15,6 +18,8 @@ export interface VerificationProps {
   redirectUrl?: string;
   className?: string;
   theme?: 'light' | 'dark';
+  /** Seamless embedded mode inside host iframe (no outer dark screen or double card) */
+  embed?: boolean;
   allowedDocumentTypes?: ('passport' | 'drivers_license' | 'national_id')[];
   enableMobileHandoff?: boolean;
   verificationMode?: 'full' | 'document_only' | 'identity' | 'age_only';
@@ -39,49 +44,33 @@ export interface VerificationResult {
 }
 
 // ─── Step definitions ──────────────────────────────────────────────────────
-// 1 Initialize  2 Front Doc  3 Front OCR  4 Back Doc  5 Cross-Check  6 Selfie  7 Done
+// 1 Initialize  2 Upload Documents  5 Verifying  6 Liveness  7 Done
 // ─────────────────────────────────────────────────────────────────────────────
 
 const FULL_STEPS = [
-  { step: 1, label: 'Start' },
-  { step: 2, label: 'Front ID' },
-  { step: 3, label: 'Scanning' },
-  { step: 4, label: 'Back ID' },
-  { step: 5, label: 'Checking' },
-  { step: 6, label: 'Selfie' },
-  { step: 7, label: 'Done' },
+  { step: 2, label: 'Tải giấy tờ' },
+  { step: 5, label: 'Kiểm tra' },
+  { step: 6, label: 'Khuôn mặt' },
+  { step: 7, label: 'Hoàn tất' },
 ];
 
 const DOCUMENT_ONLY_STEPS = [
-  { step: 1, label: 'Start' },
-  { step: 2, label: 'Front ID' },
-  { step: 3, label: 'Scanning' },
-  { step: 4, label: 'Back ID' },
-  { step: 5, label: 'Checking' },
-  { step: 7, label: 'Done' },
+  { step: 2, label: 'Tải giấy tờ' },
+  { step: 5, label: 'Kiểm tra' },
+  { step: 7, label: 'Hoàn tất' },
 ];
 
 const IDENTITY_STEPS = [
-  { step: 1, label: 'Start' },
-  { step: 2, label: 'Front ID' },
-  { step: 3, label: 'Scanning' },
-  { step: 6, label: 'Selfie' },
-  { step: 7, label: 'Done' },
+  { step: 2, label: 'Giấy tờ' },
+  { step: 5, label: 'Kiểm tra' },
+  { step: 6, label: 'Khuôn mặt' },
+  { step: 7, label: 'Hoàn tất' },
 ];
 
 const AGE_ONLY_STEPS = [
-  { step: 1, label: 'Start' },
-  { step: 2, label: 'Upload ID' },
-  { step: 7, label: 'Done' },
+  { step: 2, label: 'Tải giấy tờ' },
+  { step: 7, label: 'Hoàn tất' },
 ];
-
-interface FrontOCRData {
-  document_number?: string;
-  full_name?: string;
-  date_of_birth?: string;
-  expiry_date?: string;
-  nationality?: string;
-}
 
 const EndUserVerification: React.FC<VerificationProps> = ({
   apiKey,
@@ -93,6 +82,7 @@ const EndUserVerification: React.FC<VerificationProps> = ({
   redirectUrl: rawRedirectUrl,
   className = '',
   theme = 'light',
+  embed = false,
   allowedDocumentTypes = ['passport', 'drivers_license', 'national_id'],
   enableMobileHandoff = false,
   verificationMode,
@@ -109,15 +99,21 @@ const EndUserVerification: React.FC<VerificationProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [showMobileChoice, setShowMobileChoice] = useState(enableMobileHandoff);
 
-  // Front doc state
+  // Front & Back doc state (selected independently before unified verification)
   const [documentType, setDocumentType] = useState<string>('national_id');
   const [frontFile, setFrontFile] = useState<File | null>(null);
   const [frontPreviewUrl, setFrontPreviewUrl] = useState<string | null>(null);
-  const [frontOCR, setFrontOCR] = useState<FrontOCRData | null>(null);
+  const [frontError, setFrontError] = useState<string | null>(null);
 
-  // Back doc state
   const [backFile, setBackFile] = useState<File | null>(null);
   const [backPreviewUrl, setBackPreviewUrl] = useState<string | null>(null);
+  const [backError, setBackError] = useState<string | null>(null);
+  const [docGeneralError, setDocGeneralError] = useState<string | null>(null);
+
+  // Optional camera capture for document sides
+  const [cameraSupported, setCameraSupported] = useState(false);
+  const [showCamera, setShowCamera] = useState(false);
+  const [cameraVariant, setCameraVariant] = useState<'front' | 'back'>('front');
 
   // Passport back-skip state
   const [skipBack, setSkipBack] = useState(false);
@@ -147,6 +143,7 @@ const EndUserVerification: React.FC<VerificationProps> = ({
 
   useEffect(() => {
     mountedRef.current = true;
+    setCameraSupported(Boolean(navigator.mediaDevices?.getUserMedia));
     return () => {
       mountedRef.current = false;
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
@@ -239,183 +236,193 @@ const EndUserVerification: React.FC<VerificationProps> = ({
     }
   };
 
-  // ── Step 2: Upload front document ─────────────────────────────────────────
-  const handleFrontFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // ── Step 2: Unified document selection & verification (Front + Back) ──────
+  const requiresBackInput = !isAgeOnly && !isIdentity && documentType !== 'passport';
+
+  const handleFrontSelect = (file: File) => {
     if (frontPreviewUrl) URL.revokeObjectURL(frontPreviewUrl);
     setFrontFile(file);
     setFrontPreviewUrl(URL.createObjectURL(file));
+    setFrontError(null);
+    setDocGeneralError(null);
   };
 
-  const uploadFrontDocument = async () => {
-    if (!frontFile || !verificationId) return;
-    setIsLoading(true);
-    try {
-      const formData = new FormData();
-      formData.append('document_type', documentType);
-      formData.append('document', frontFile);
+  const handleFrontRemove = () => {
+    if (frontPreviewUrl) URL.revokeObjectURL(frontPreviewUrl);
+    setFrontFile(null);
+    setFrontPreviewUrl(null);
+    setFrontError(null);
+    setDocGeneralError(null);
+  };
 
-      const res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/front-document`, {
-        method: 'POST',
-        headers: authHeader,
-        body: formData,
-      });
+  const handleBackSelect = (file: File) => {
+    if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
+    setBackFile(file);
+    setBackPreviewUrl(URL.createObjectURL(file));
+    setBackError(null);
+    setDocGeneralError(null);
+  };
+
+  const handleBackRemove = () => {
+    if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
+    setBackFile(null);
+    setBackPreviewUrl(null);
+    setBackError(null);
+    setDocGeneralError(null);
+  };
+
+  const handleDocumentTypeChange = (nextType: string) => {
+    setDocumentType(nextType);
+    setFrontError(null);
+    setBackError(null);
+    setDocGeneralError(null);
+  };
+
+  const handleOpenCamera = (side: 'front' | 'back') => {
+    setCameraVariant(side);
+    setShowCamera(true);
+  };
+
+  const handleCameraCapture = (file: File) => {
+    setShowCamera(false);
+    if (cameraVariant === 'front') handleFrontSelect(file);
+    else handleBackSelect(file);
+  };
+
+  const MAX_POLL_ATTEMPTS = 60; // 60 × 2s = 2 minutes max
+
+  const verifyDocuments = async () => {
+    if (isLoading || !verificationId || !frontFile) return;
+    if (requiresBackInput && !backFile) return;
+
+    setIsLoading(true);
+    setFrontError(null);
+    setBackError(null);
+    setDocGeneralError(null);
+
+    try {
+      // Pre-validate BOTH images locally before hitting backend so per-side issues
+      // never clear the other valid image or mutate the backend session.
+      const frontCheck = await validateDocumentImageFile(frontFile, 'Mặt trước');
+      const backCheck = requiresBackInput && backFile
+        ? await validateDocumentImageFile(backFile, 'Mặt sau')
+        : { valid: true };
+
+      if (!frontCheck.valid || !backCheck.valid) {
+        if (!mountedRef.current) return;
+        setFrontError(frontCheck.valid ? null : (frontCheck.error || 'Ảnh mặt trước chưa đạt yêu cầu.'));
+        setBackError(backCheck.valid ? null : (backCheck.error || 'Ảnh mặt sau chưa đạt yêu cầu.'));
+        return;
+      }
+
+      let res: Response;
+      if (requiresBackInput && backFile) {
+        const formData = new FormData();
+        formData.append('document_type', documentType);
+        formData.append('frontDocument', frontFile);
+        formData.append('backDocument', backFile);
+
+        res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/documents`, {
+          method: 'POST',
+          headers: authHeader,
+          body: formData,
+        });
+      } else {
+        const formData = new FormData();
+        formData.append('document_type', documentType);
+        formData.append('document', frontFile);
+
+        res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/front-document`, {
+          method: 'POST',
+          headers: authHeader,
+          body: formData,
+        });
+      }
+
+      const data = await res.json().catch(() => ({} as any));
+      if (!mountedRef.current) return;
+
       if (!res.ok) {
-        const err = await res.json().catch(() => ({} as any));
-        // The verification may already be terminal (rejected in a previous step) —
-        // route to the result screen with Try Again instead of a dead-end toast (#53).
-        if ((res.status === 409 || ['failed', 'manual_review'].includes(err?.final_result))
+        if (data?.side_errors) {
+          setFrontError(data.side_errors.front || null);
+          setBackError(data.side_errors.back || null);
+          return;
+        }
+        if ((res.status === 409 || ['failed', 'manual_review'].includes(data?.final_result))
             && await showResultIfTerminal(verificationId)) {
           return;
         }
-        throw new Error(err.message || 'Failed to upload document');
+        throw new Error(data?.message || 'Không thể xác minh giấy tờ. Vui lòng thử lại.');
       }
-      const data = await res.json();
-      // Age-only mode: front-document response includes final_result directly
+
       if (isAgeOnly && data.age_verification) {
         showFinalResult(data);
         return;
       }
-      toast.success('Document uploaded successfully');
-      // Passport or identity flow: skip back doc, go to scanning then liveness
-      const backSkipped = isIdentity || data.detected_document_type === 'passport' || data.requires_back === false;
-      if (backSkipped) {
-        setSkipBack(true);
-        setCurrentStep(3);
-        pollFrontOCRForIdentity();
-      } else {
-        setCurrentStep(3);
-        pollFrontOCR();
+
+      if (data.final_result === 'failed' || data.final_result === 'manual_review' || data.final_result === 'verified') {
+        showFinalResult(data);
+        return;
       }
+
+      if (data.rejection_reason) {
+        if (data.side_errors?.front) setFrontError(data.side_errors.front);
+        if (data.side_errors?.back) setBackError(data.side_errors.back);
+        if (!data.side_errors) {
+          setDocGeneralError(data.message || 'Xác minh giấy tờ không đạt yêu cầu. Vui lòng kiểm tra lại ảnh.');
+        }
+        return;
+      }
+
+      const backSkipped = !requiresBackInput || data.detected_document_type === 'passport' || data.requires_back === false;
+      if (backSkipped) setSkipBack(true);
+
+      // Only proceed to Liveness after backend confirms document pipeline is complete (AWAITING_LIVE)
+      if (data.status === 'AWAITING_LIVE') {
+        toast.success('Đã xác minh giấy tờ thành công');
+        setCurrentStep(6);
+        return;
+      }
+
+      // If still asynchronously finalizing, poll backend until AWAITING_LIVE or terminal result
+      setCurrentStep(5);
+      pollDocumentCompletion();
     } catch (err: any) {
-      toast.error(err.message || 'Failed to upload document');
+      if (mountedRef.current) {
+        const msg = err?.message || 'Lỗi kết nối khi xác minh giấy tờ. Vui lòng thử lại.';
+        setDocGeneralError(msg);
+        toast.error(msg);
+      }
     } finally {
       if (mountedRef.current) setIsLoading(false);
     }
   };
 
-  // ── Step 3: Poll for front OCR completion ─────────────────────────────────
-  const MAX_POLL_ATTEMPTS = 60; // 60 × 2s = 2 minutes max
-
-  const pollFrontOCR = async (attempt = 0) => {
+  // ── Step 5: Poll until backend confirms documents verified & ready for Liveness ──
+  const pollDocumentCompletion = async (attempt = 0) => {
     if (!verificationId || !mountedRef.current) return;
     if (attempt >= MAX_POLL_ATTEMPTS) {
-      toast.error('Verification timed out. Please refresh and try again.');
+      setDocGeneralError('Quá thời gian chờ xác minh giấy tờ. Vui lòng thử lại.');
+      setCurrentStep(2);
       return;
     }
     try {
       const data = await apiGet(`/api/v2/verify/${verificationId}/status`);
       if (!mountedRef.current) return;
-      if (data.ocr_data && Object.keys(data.ocr_data).length > 0) {
-        setFrontOCR(data.ocr_data);
-        setCurrentStep(4); // Proceed to back-doc upload
-      } else if (data.final_result === 'failed' || data.final_result === 'manual_review') {
-        showFinalResult(data);
-      } else {
-        setTimeout(() => pollFrontOCR(attempt + 1), 2000);
-      }
-    } catch {
-      if (mountedRef.current) setTimeout(() => pollFrontOCR(attempt + 1), 2000);
-    }
-  };
 
-  // ── Step 3b: Poll for front OCR (back-skip modes — identity/passport) ──────
-  const pollFrontOCRForIdentity = async (attempt = 0) => {
-    if (!verificationId || !mountedRef.current) return;
-    if (attempt >= MAX_POLL_ATTEMPTS) {
-      toast.error('Verification timed out. Please refresh and try again.');
-      return;
-    }
-    try {
-      const data = await apiGet(`/api/v2/verify/${verificationId}/status`);
-      if (!mountedRef.current) return;
-      // Check final_result first — document_only + passport completes after front
       if (data.final_result !== null && data.final_result !== undefined) {
         showFinalResult(data);
-      } else if (data.ocr_data && Object.keys(data.ocr_data).length > 0) {
-        setFrontOCR(data.ocr_data);
-        setCurrentStep(6); // Skip back doc — go directly to selfie/liveness
-      } else {
-        setTimeout(() => pollFrontOCRForIdentity(attempt + 1), 2000);
+        return;
       }
+
+      if (data.status === 'AWAITING_LIVE') {
+        setCurrentStep(6);
+        return;
+      }
+
+      setTimeout(() => pollDocumentCompletion(attempt + 1), 2000);
     } catch {
-      if (mountedRef.current) setTimeout(() => pollFrontOCRForIdentity(attempt + 1), 2000);
-    }
-  };
-
-  // ── Step 4: Upload back document ──────────────────────────────────────────
-  const handleBackFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
-    setBackFile(file);
-    setBackPreviewUrl(URL.createObjectURL(file));
-  };
-
-  const uploadBackDocument = async () => {
-    if (!backFile || !verificationId) return;
-    setIsLoading(true);
-    try {
-      const formData = new FormData();
-      formData.append('document', backFile);
-      formData.append('document_type', documentType);
-
-      const res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/back-document`, {
-        method: 'POST',
-        headers: authHeader,
-        body: formData,
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({} as any));
-        if ((res.status === 409 || ['failed', 'manual_review'].includes(err?.final_result))
-            && await showResultIfTerminal(verificationId)) {
-          return;
-        }
-        throw new Error(err.message || 'Failed to upload back document');
-      }
-      toast.success('Back document uploaded');
-      setCurrentStep(5);
-      pollCrossValidation();
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to upload back document');
-    } finally {
-      if (mountedRef.current) setIsLoading(false);
-    }
-  };
-
-  // ── Step 5: Poll for cross-validation completion ──────────────────────────
-  const pollCrossValidation = async (attempt = 0) => {
-    if (!verificationId || !mountedRef.current) return;
-    if (attempt >= MAX_POLL_ATTEMPTS) {
-      toast.error('Document validation timed out. Please refresh and try again.');
-      return;
-    }
-    try {
-      const data = await apiGet(`/api/v2/verify/${verificationId}/status`);
-      if (!mountedRef.current) return;
-
-      // Cross-validation is auto-triggered during back-document upload in v2.
-      // Check if results are available or if a terminal state was reached.
-      const isComplete = !!data.cross_validation_results || data.final_result !== null;
-
-      if (isComplete) {
-        if (data.final_result === 'failed') {
-          // Hard fraud failure (data inconsistency) — skip live capture
-          showFinalResult(data);
-        } else if (isDocumentOnly || data.final_result !== null) {
-          // document_only: cross-validation is the final gate
-          showFinalResult(data);
-        } else {
-          // Cross-validation passed or needs review — proceed to live capture.
-          setCurrentStep(6);
-        }
-      } else {
-        // Still processing — keep polling
-        setTimeout(() => pollCrossValidation(attempt + 1), 2000);
-      }
-    } catch {
-      if (mountedRef.current) setTimeout(() => pollCrossValidation(attempt + 1), 2000);
+      if (mountedRef.current) setTimeout(() => pollDocumentCompletion(attempt + 1), 2000);
     }
   };
 
@@ -636,9 +643,11 @@ const EndUserVerification: React.FC<VerificationProps> = ({
       if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
       setFrontFile(null);
       setFrontPreviewUrl(null);
+      setFrontError(null);
       setBackFile(null);
       setBackPreviewUrl(null);
-      setFrontOCR(null);
+      setBackError(null);
+      setDocGeneralError(null);
       setFinalResult(null);
       setSkipBack(false);
       if (redirectTimerRef.current) {
@@ -657,79 +666,77 @@ const EndUserVerification: React.FC<VerificationProps> = ({
   const baseSteps = isAgeOnly ? AGE_ONLY_STEPS
     : (isIdentity || skipBack)
       ? (isDocumentOnly
-        ? [{ step: 1, label: 'Start' }, { step: 2, label: 'Front ID' }, { step: 3, label: 'Scanning' }, { step: 7, label: 'Done' }]
+        ? [{ step: 2, label: 'Giấy tờ' }, { step: 5, label: 'Kiểm tra' }, { step: 7, label: 'Hoàn tất' }]
         : IDENTITY_STEPS)
     : isDocumentOnly ? DOCUMENT_ONLY_STEPS
     : FULL_STEPS;
   // Insert voice step before Done when voice auth is enabled
   const steps = voiceAuthEnabled
-    ? [...baseSteps.filter(s => s.step !== 7), { step: 65, label: 'Voice' }, { step: 7, label: 'Done' }]
+    ? [...baseSteps.filter(s => s.step !== 7), { step: 65, label: 'Giọng nói' }, { step: 7, label: 'Hoàn tất' }]
     : baseSteps;
-  const stepIdx = steps.findIndex(s => s.step === currentStep);
+  const stepIdx = currentStep === 1 ? 0 : steps.findIndex(s => s.step === currentStep);
   const activeStepIdx = stepIdx >= 0 ? stepIdx : steps.length - 1;
 
   const renderProgress = () => (
-    <div className="mb-8">
-      <div className="stepper">
-        {steps.map(({ step, label }, i) => (
-          <div key={step} className={`step ${activeStepIdx === i ? 'active' : activeStepIdx > i ? 'done' : ''}`}>
-            <span className="step-n">{String(i + 1).padStart(2, '0')}</span>
-            <span>{label}</span>
-          </div>
-        ))}
+    <div style={{ marginBottom: 20 }}>
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))`,
+          gap: 8,
+        }}
+      >
+        {steps.map(({ step, label }, i) => {
+          const isActive = activeStepIdx === i;
+          const isDone = activeStepIdx > i;
+          return (
+            <div key={step} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div
+                style={{
+                  height: 4,
+                  borderRadius: 9999,
+                  background: isDone || isActive ? 'var(--accent)' : 'var(--rule)',
+                  opacity: isDone ? 0.55 : 1,
+                }}
+              />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                <span
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: '9999px',
+                    flexShrink: 0,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 10,
+                    fontWeight: 700,
+                    background: isActive ? 'var(--accent)' : isDone ? 'var(--accent-soft)' : 'var(--panel)',
+                    color: isActive ? '#ffffff' : isDone ? 'var(--accent)' : 'var(--mid)',
+                    border: `1px solid ${isActive || isDone ? 'var(--accent)' : 'var(--rule)'}`,
+                  }}
+                >
+                  {isDone ? '✓' : i + 1}
+                </span>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: isActive ? 700 : 500,
+                    color: isActive ? 'var(--ink)' : isDone ? 'var(--accent)' : 'var(--mid)',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {label}
+                </span>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
-
-  // ── File upload area ───────────────────────────────────────────────────────
-  const renderFileArea = (
-    id: string,
-    previewUrl: string | null,
-    onChange: (e: React.ChangeEvent<HTMLInputElement>) => void,
-    label: string,
-  ) => (
-    <div className="file-upload-zone">
-      <input type="file" accept="image/*" onChange={onChange} className="hidden" id={id} />
-      <label htmlFor={id} className="cursor-pointer block">
-        {previewUrl ? (
-          <img src={previewUrl} alt="Preview" className="max-h-40 mx-auto" style={{ border: '1px solid var(--rule)' }} />
-        ) : (
-          <div className="py-4">
-            <div className="mono" style={{ fontSize: 24, marginBottom: 12, color: 'var(--mid)' }}>+</div>
-            <p className="font-medium" style={{ color: 'var(--ink)' }}>{label}</p>
-            <p className="mono" style={{ fontSize: 11, marginTop: 4, color: 'var(--soft)', letterSpacing: '0.04em' }}>JPG, PNG up to 10MB</p>
-          </div>
-        )}
-      </label>
-    </div>
-  );
-
-  // ── OCR summary card ───────────────────────────────────────────────────────
-  const renderOCRSummary = () => {
-    if (!frontOCR) return null;
-    const fields: [string, string | undefined][] = [
-      ['Name', frontOCR.full_name],
-      ['Document #', frontOCR.document_number],
-      ['Date of Birth', frontOCR.date_of_birth],
-      ['Expiry', frontOCR.expiry_date],
-      ['Nationality', frontOCR.nationality],
-    ];
-    const visible = fields.filter(([, v]) => v);
-    if (!visible.length) return null;
-    return (
-      <div className="mb-5">
-        <p className="eyebrow" style={{ marginBottom: 8 }}>Front ID -- Extracted Data</p>
-        <div className="result-grid">
-          {visible.map(([label, value]) => (
-            <React.Fragment key={label}>
-              <div>{label}</div>
-              <div style={{ color: 'var(--ink)' }}>{value}</div>
-            </React.Fragment>
-          ))}
-        </div>
-      </div>
-    );
-  };
 
   // ── Step content ───────────────────────────────────────────────────────────
   const renderStepContent = () => {
@@ -744,109 +751,63 @@ const EndUserVerification: React.FC<VerificationProps> = ({
           </div>
         );
 
-      // ── 2: Upload front document ─────────────────────────────────────────
+      // ── 2: Upload Front & Back documents together ───────────────────────
       case 2:
         return (
-          <div className="space-y-5">
+          <div className="space-y-4">
             <div className="text-center">
               <h2 className="text-xl font-semibold mb-1" style={{ color: 'var(--ink)' }}>
-                {isAgeOnly ? 'Upload Your ID' : 'Upload Front of ID'}
+                {isAgeOnly
+                  ? 'Tải lên giấy tờ tùy thân'
+                  : requiresBackInput
+                    ? 'Tải lên 2 mặt giấy tờ tùy thân'
+                    : 'Tải lên mặt trước giấy tờ'}
               </h2>
               <p className="text-sm" style={{ color: 'var(--mid)' }}>
                 {isAgeOnly
-                  ? 'Upload your government-issued ID to verify your age'
-                  : isIdentity
-                    ? 'Take a clear photo of the front of your ID -- no back scan needed'
-                    : 'Take a clear photo of the front of your government-issued ID'}
+                  ? 'Chọn hoặc chụp ảnh rõ nét giấy tờ tùy thân để xác minh độ tuổi'
+                  : requiresBackInput
+                    ? 'Chọn hoặc chụp cả mặt trước và mặt sau, sau đó nhấn Xác minh giấy tờ'
+                    : 'Chọn hoặc chụp ảnh rõ nét trang thông tin giấy tờ (chỉ cần 1 mặt)'}
               </p>
             </div>
 
-            <div>
-              <label className="form-label">Document Type</label>
-              <select
-                value={documentType}
-                onChange={e => setDocumentType(e.target.value)}
-                className="form-input"
-              >
-                {allowedDocumentTypes.includes('national_id') && <option value="national_id">National ID</option>}
-                {allowedDocumentTypes.includes('passport') && <option value="passport">Passport</option>}
-                {allowedDocumentTypes.includes('drivers_license') && <option value="drivers_license">Driver's License</option>}
-              </select>
-            </div>
-
-            {renderFileArea('front-upload', frontPreviewUrl, handleFrontFileSelect, 'Upload Front of ID')}
-
-            {frontFile && (
-              <button
-                onClick={uploadFrontDocument}
-                disabled={isLoading}
-                className="btn-accent w-full disabled:opacity-50"
-                style={{ padding: '14px 24px', justifyContent: 'center' }}
-              >
-                {isLoading ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <div className="loading-spinner" style={{ width: 16, height: 16 }} />
-                    Uploading...
-                  </span>
-                ) : 'Continue'}
-              </button>
-            )}
+            <DualDocumentUpload
+              documentType={documentType}
+              onDocumentTypeChange={handleDocumentTypeChange}
+              allowedDocumentTypes={allowedDocumentTypes}
+              requiresBack={requiresBackInput}
+              frontFile={frontFile}
+              frontPreviewUrl={frontPreviewUrl}
+              frontError={frontError}
+              backFile={backFile}
+              backPreviewUrl={backPreviewUrl}
+              backError={backError}
+              onSelectFront={handleFrontSelect}
+              onRemoveFront={handleFrontRemove}
+              onSelectBack={handleBackSelect}
+              onRemoveBack={handleBackRemove}
+              onOpenCamera={handleOpenCamera}
+              cameraSupported={cameraSupported}
+              onSubmit={verifyDocuments}
+              isSubmitting={isLoading}
+              submittingLabel="Đang kiểm tra & xác minh giấy tờ..."
+              generalError={docGeneralError}
+            />
           </div>
         );
 
-      // ── 3: Processing front OCR ──────────────────────────────────────────
-      case 3:
-        return (
-          <div className="text-center py-8">
-            <div className="loading-spinner-glass mx-auto mb-5" />
-            <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--ink)' }}>Reading Your ID</h2>
-            <p className="text-sm" style={{ color: 'var(--mid)' }}>Extracting information from the front of your document...</p>
-            <p className="mono" style={{ fontSize: 11, marginTop: 8, color: 'var(--soft)', letterSpacing: '0.04em' }}>Please don't close this window</p>
-          </div>
-        );
-
-      // ── 4: Upload back document ──────────────────────────────────────────
-      case 4:
-        return (
-          <div className="space-y-5">
-            <div className="text-center">
-              <h2 className="text-xl font-semibold mb-1" style={{ color: 'var(--ink)' }}>Upload Back of ID</h2>
-              <p className="text-sm" style={{ color: 'var(--mid)' }}>We need both sides to cross-validate your identity</p>
-            </div>
-
-            {renderOCRSummary()}
-
-            {renderFileArea('back-upload', backPreviewUrl, handleBackFileSelect, 'Upload Back of ID')}
-
-            {backFile && (
-              <button
-                onClick={uploadBackDocument}
-                disabled={isLoading}
-                className="btn-accent w-full disabled:opacity-50"
-                style={{ padding: '14px 24px', justifyContent: 'center' }}
-              >
-                {isLoading ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <div className="loading-spinner" style={{ width: 16, height: 16 }} />
-                    Uploading...
-                  </span>
-                ) : 'Continue'}
-              </button>
-            )}
-          </div>
-        );
-
-      // ── 5: Cross-validation processing ──────────────────────────────────
+      // ── 5: Document verification & cross-validation processing ──────────
       case 5:
         return (
           <div className="text-center py-8">
             <div className="loading-spinner-glass mx-auto mb-5" />
-            <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--ink)' }}>Verifying Your Documents</h2>
-            <p className="text-sm" style={{ color: 'var(--mid)' }}>Cross-checking the front and back of your ID...</p>
-            <ul className="checklist" style={{ marginTop: 16, maxWidth: 240, marginLeft: 'auto', marginRight: 'auto' }}>
-              <li><span className="dot">--</span><span>Barcode / QR scanning</span></li>
-              <li><span className="dot">--</span><span>Data cross-validation</span></li>
-              <li style={{ borderBottom: 'none' }}><span className="dot">--</span><span>Authenticity check</span></li>
+            <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--ink)' }}>Đang xác minh giấy tờ</h2>
+            <p className="text-sm" style={{ color: 'var(--mid)' }}>Hệ thống đang kiểm tra chất lượng, nhận diện OCR và đối chiếu 2 mặt...</p>
+            <ul className="checklist" style={{ marginTop: 16, maxWidth: 260, marginLeft: 'auto', marginRight: 'auto' }}>
+              <li><span className="dot">--</span><span>Kiểm tra chất lượng ảnh</span></li>
+              <li><span className="dot">--</span><span>Nhận diện thông tin OCR &amp; QR/MRZ</span></li>
+              <li style={{ borderBottom: 'none' }}><span className="dot">--</span><span>Đối chiếu tính xác thực 2 mặt</span></li>
             </ul>
           </div>
         );
@@ -1151,10 +1112,16 @@ const EndUserVerification: React.FC<VerificationProps> = ({
 
   // ── Root render ────────────────────────────────────────────────────────────
   return (
-    <div className={`min-h-screen ${className} flex items-center justify-center p-4`} style={{ background: 'var(--paper)' }}>
-      <div className="w-full max-w-lg">
-        <div className="card" style={{ overflow: 'hidden' }}>
-          <div className="p-8">
+    <div
+      className={embed ? `w-full ${className}` : `min-h-screen ${className} flex items-center justify-center p-4`}
+      style={{ background: 'var(--paper)' }}
+    >
+      <div className={embed ? 'w-full' : 'w-full max-w-xl'}>
+        <div
+          className={embed ? '' : 'card'}
+          style={embed ? { background: 'var(--paper)' } : { overflow: 'hidden' }}
+        >
+          <div className={embed ? 'py-2 px-1' : 'p-6 sm:p-8'}>
             {showMobileChoice ? (
               <div className="py-4">
                 <h2 className="text-xl font-bold text-center mb-1" style={{ color: 'var(--ink)' }}>How would you like to verify?</h2>
@@ -1205,6 +1172,19 @@ const EndUserVerification: React.FC<VerificationProps> = ({
           </div>
         </div>
       </div>
+      {showCamera && (
+        <IDCameraCapture
+          variant={cameraVariant}
+          onCapture={handleCameraCapture}
+          onClose={() => setShowCamera(false)}
+          onFallback={() => {
+            setShowCamera(false);
+            setCameraSupported(false);
+            const inputId = cameraVariant === 'front' ? 'doc-input-front' : 'doc-input-back';
+            setTimeout(() => document.getElementById(inputId)?.click(), 100);
+          }}
+        />
+      )}
     </div>
   );
 };

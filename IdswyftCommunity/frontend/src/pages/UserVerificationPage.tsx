@@ -27,8 +27,9 @@ const UserVerificationPage: React.FC = () => {
   const apiKey = searchParams.get('api_key') || process.env.REACT_APP_IDSWYFT_API_KEY || '';
   const userId = searchParams.get('user_id') || '';
   const redirectUrl = sanitizeRedirectUrl(searchParams.get('redirect_url') || '');
-  const theme = (searchParams.get('theme') as 'light' | 'dark') || 'dark';
-  const showBackButton = searchParams.get('show_back') !== 'false';
+  const embed = searchParams.get('embed') === 'true';
+  const theme = (searchParams.get('theme') as 'light' | 'dark') || (embed ? 'light' : 'dark');
+  const showBackButton = !embed && searchParams.get('show_back') !== 'false';
   const addressVerifEnabled = searchParams.get('address_verif') === 'true';
   const verificationMode = (searchParams.get('verification_mode') as 'full' | 'age_only') || undefined;
   const ageThreshold = searchParams.get('age_threshold') ? parseInt(searchParams.get('age_threshold')!, 10) : undefined;
@@ -49,7 +50,7 @@ const UserVerificationPage: React.FC = () => {
 
   const viewOnly = !sessionParam && (!apiKey || !userId);
 
-  const [phase, setPhase] = useState<Phase>('choice');
+  const [phase, setPhase] = useState<Phase>(embed ? 'desktop' : 'choice');
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' && window.innerWidth < 768
   );
@@ -74,6 +75,37 @@ const UserVerificationPage: React.FC = () => {
   const showPoweredBy = pageConfig?.showPoweredBy ?? true;
 
   useEffect(() => { injectFonts(); }, []);
+
+  // Sync HTML data-theme attribute so CSS variables follow ?theme=light|dark
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  // Auto-report exact content height to parent window in embedded iframe mode.
+  // Measure #root's child (not documentElement.scrollHeight) so the iframe can
+  // both grow and shrink cleanly without feedback-loop ratcheting.
+  useEffect(() => {
+    if (!embed || window.parent === window) return;
+    let lastSent = 0;
+    const postHeight = () => {
+      const target = document.getElementById('root')?.firstElementChild as HTMLElement | null;
+      const h = Math.ceil(target ? target.getBoundingClientRect().height : document.body?.offsetHeight || 0);
+      if (h > 0 && Math.abs(h - lastSent) > 2) {
+        lastSent = h;
+        window.parent.postMessage({ type: 'IDSWYFT_RESIZE', height: h }, '*');
+      }
+    };
+    postHeight();
+    const ro = new ResizeObserver(postHeight);
+    const rootChild = document.getElementById('root')?.firstElementChild;
+    if (rootChild) ro.observe(rootChild);
+    else if (document.body) ro.observe(document.body);
+    const iv = window.setInterval(postHeight, 500);
+    return () => {
+      ro.disconnect();
+      window.clearInterval(iv);
+    };
+  }, [embed, phase, sessionReady]);
 
   // Fetch session info when using session token (replaces api_key-based page-config)
   useEffect(() => {
@@ -166,6 +198,8 @@ const UserVerificationPage: React.FC = () => {
         if (effectiveMode) url += `&verification_mode=${effectiveMode}`;
         if (effectiveAgeThreshold) url += `&age_threshold=${effectiveAgeThreshold}`;
         if (redirectUrl) url += `&redirect_url=${encodeURIComponent(redirectUrl)}`;
+        if (embed) url += '&embed=true';
+        if (theme) url += `&theme=${encodeURIComponent(theme)}`;
 
         navigate(url, { replace: true });
       } catch {
@@ -402,7 +436,26 @@ const UserVerificationPage: React.FC = () => {
   // ── Phase: desktop ────────────────────────────────────────────────
   if (!viewOnly && phase === 'desktop') {
     return (
-      <div className="relative min-h-screen">
+      <div className={embed ? 'relative w-full' : 'relative min-h-screen'}>
+        {embed && theme === 'light' && (
+          <style>{`
+            :root, html[data-theme="light"] {
+              --paper: #ffffff;
+              --panel: #f8fafc;
+              --ink: #0f172a;
+              --mid: #475569;
+              --soft: #64748b;
+              --rule: #e2e8f0;
+              --rule-strong: #cbd5e1;
+              --accent: #1d4ed8;
+              --accent-ink: #1d4ed8;
+              --accent-soft: #eff6ff;
+              --flag: #dc2626;
+              --flag-soft: #fef2f2;
+            }
+            html, body { background: #ffffff !important; margin: 0; padding: 0; }
+          `}</style>
+        )}
         <BackBtn />
         <EndUserVerification
           apiKey={effectiveApiKey}
@@ -411,6 +464,7 @@ const UserVerificationPage: React.FC = () => {
           sessionVerificationId={sessionVerificationId || undefined}
           redirectUrl={redirectUrl}
           theme={theme}
+          embed={embed}
           onComplete={handleVerificationComplete}
           onRedirect={handleRedirect}
           allowedDocumentTypes={['passport', 'drivers_license', 'national_id']}

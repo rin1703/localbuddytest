@@ -164,6 +164,12 @@ export default function FloatingChatWidget() {
   // Tải danh sách hội thoại
   const loadConversations = useCallback(async () => {
     if (!token || !user) return;
+    if (
+      ["local", "traveler"].includes(user.role) &&
+      (user.kycStatus !== "Verified" || (user.role === "local" && !user.profileComplete))
+    ) {
+      return;
+    }
     try {
       setLoadingConversations(true);
       const { data } = await api.get("/chat/conversations");

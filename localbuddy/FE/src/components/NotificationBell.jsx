@@ -1,8 +1,23 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, CheckCheck } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import api, { API_BASE_URL } from "../services/api";
 import { getSocket } from "../utils/socket";
+
+function isUserOnboardingComplete() {
+  try {
+    const raw = localStorage.getItem("lb_user");
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    const u = parsed.user && !parsed.fullName ? parsed.user : parsed;
+    if (!u || !["local", "traveler"].includes(u.role)) return true;
+    if (u.kycStatus !== "Verified") return false;
+    if (u.role === "local" && !u.profileComplete) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export default function NotificationBell({ onNavigate }) {
   const [notifications, setNotifications] = useState([]);
@@ -11,20 +26,42 @@ export default function NotificationBell({ onNavigate }) {
   const [pageCount, setPageCount] = useState(1);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState("");
+  const onboardingBlockedRef = useRef(!isUserOnboardingComplete());
   const navigate = useNavigate();
 
-  const loadNotifications = useCallback(async (requestedPage = page) => {
+  const loadNotifications = useCallback(async (requestedPage = page, { force = false } = {}) => {
+    if (!isUserOnboardingComplete()) {
+      onboardingBlockedRef.current = true;
+      setNotifications([]);
+      setUnreadCount(0);
+      return;
+    }
+    if (onboardingBlockedRef.current && !force) return;
     try {
       const targetPage = Number.isInteger(requestedPage) ? requestedPage : page;
       const { data } = await api.get("/notifications", {
         params: { page: targetPage },
       });
+      onboardingBlockedRef.current = false;
       setNotifications(data.notifications || []);
       setUnreadCount(data.unreadCount || 0);
       setPage(data.page || targetPage);
       setPageCount(data.pageCount || 1);
       setError("");
     } catch (requestError) {
+      if (
+        requestError.response?.status === 403 &&
+        requestError.response?.data?.code === "ONBOARDING_REQUIRED"
+      ) {
+        onboardingBlockedRef.current = true;
+        setNotifications([]);
+        setUnreadCount(0);
+        setError(
+          requestError.response?.data?.message ||
+            "Vui lòng hoàn tất hồ sơ và xác minh danh tính để xem thông báo.",
+        );
+        return;
+      }
       console.error("Load header notifications error:", requestError);
       setError(requestError.response?.data?.message || "Không thể tải thông báo.");
     }
@@ -33,14 +70,21 @@ export default function NotificationBell({ onNavigate }) {
   useEffect(() => {
     loadNotifications(page);
     const interval = window.setInterval(() => loadNotifications(page), 30000);
-    window.addEventListener("lb-notifications-change", loadNotifications);
+    const onRefresh = () => loadNotifications(page);
+    const onAuthChange = () => {
+      onboardingBlockedRef.current = false;
+      loadNotifications(page, { force: true });
+    };
+    window.addEventListener("lb-notifications-change", onRefresh);
+    window.addEventListener("lb-auth-change", onAuthChange);
     const token = localStorage.getItem("lb_token");
     const socket = token ? getSocket(API_BASE_URL.replace(/\/api$/, ""), token) : null;
-    socket?.on("new_notification", loadNotifications);
+    socket?.on("new_notification", onRefresh);
     return () => {
       window.clearInterval(interval);
-      window.removeEventListener("lb-notifications-change", loadNotifications);
-      socket?.off("new_notification", loadNotifications);
+      window.removeEventListener("lb-notifications-change", onRefresh);
+      window.removeEventListener("lb-auth-change", onAuthChange);
+      socket?.off("new_notification", onRefresh);
     };
   }, [loadNotifications, page]);
 

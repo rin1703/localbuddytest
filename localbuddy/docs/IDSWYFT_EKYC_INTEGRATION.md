@@ -3,10 +3,20 @@
 ## 1. Architecture
 
 - The browser and LocalBuddyMobile never receive the Idswyft API key.
-- The authenticated LocalBuddy backend creates the Idswyft verification session and returns only the hosted verification URL.
-- The user completes the hosted Idswyft flow. Idswyft redirects to `/local-safety-ekyc`; the LocalBuddy page polls its own backend for the normalized result.
+- The authenticated LocalBuddy backend creates the Idswyft verification session (`POST /api/users/me/kyc/initialize`) and returns only the hosted verification URL (`/user-verification?session=...`).
+- `FE/src/pages/LocalSafetyEKYC.jsx` embeds that URL directly inside an `<iframe>` (`embed=true&theme=light`, with `allow="camera; microphone; fullscreen"` and no `redirect_url`) so the user completes eKYC without leaving LocalBuddy.
+- When Idswyft completes (both desktop `UserVerificationPage` and mobile `MobileVerificationPage`), it notifies the parent page via `window.parent.postMessage({ type: 'VERIFICATION_COMPLETE', result }, '*')`.
+- LocalBuddy FE verifies `event.origin === new URL(frameUrl).origin` and uses the message **only as a trigger** to call `GET /api/users/me/kyc/status` on its own backend (never trusting message payloads to mark a user `Verified`). A 15-second polling interval remains active while `Pending` as a safety net. Once status leaves `Pending`, the iframe closes and displays the backend-verified result.
 - LocalBuddy stores the Idswyft verification ID, a generated UUID used as the provider user ID, sandbox/mode metadata, timestamps and normalized status. It does not persist the hosted session token, ID images, OCR payload, selfie, face embeddings or biometric results.
 - `BuddyProfile.verified` remains a separate Admin approval flag. Successful eKYC does not automatically publish a Local profile.
+
+### Embedding headers (`frame-ancestors`)
+
+- `IdswyftCommunity/frontend/nginx.conf` removes `X-Frame-Options: SAMEORIGIN` and configures `Content-Security-Policy` with `frame-ancestors 'self' ${LOCALBUDDY_ORIGINS}`.
+- `IdswyftCommunity/frontend/Dockerfile` copies `frontend/nginx.conf` to `/etc/nginx/templates/default.conf.template` and substitutes only `${LOCALBUDDY_ORIGINS}` at container startup (via `NGINX_ENVSUBST_FILTER="^LOCALBUDDY_ORIGINS$"`).
+- Default for local development: `LOCALBUDDY_ORIGINS=http://localhost:5173`.
+- For production or HTTPS tunnel testing, set `LOCALBUDDY_ORIGINS` (space-separated origins) in your Idswyft Docker environment, e.g. `LOCALBUDDY_ORIGINS="https://localbuddy.example.com"`.
+- The root `IdswyftCommunity/nginx/nginx.conf` is not used by the Community Docker Compose stack and does not need modification.
 
 ## 2. Local development – Backend
 
@@ -28,30 +38,37 @@ IDSWYFT_REQUIRE_TRAVELER_KYC=false
 
 ## 3. Local development – Website
 
-1. Run Idswyft Community Edition with Docker and confirm the frontend is reachable at `http://localhost`.
+1. Rebuild/start Idswyft Community Edition with Docker (`LOCALBUDDY_ORIGINS=http://localhost:5173` by default) and confirm it is reachable at your configured `IDSWYFT_FRONTEND_URL`.
 2. Start LocalBuddy backend from `BE/` (`npm install`, then `npm run dev`).
 3. Start LocalBuddy frontend from `FE/` (`npm install`, then `npm run dev`).
 4. Open `http://localhost:5173`, sign in as a Local test account and open **An toàn và eKYC**.
-5. Accept the consent and start verification. LocalBuddy backend creates the Idswyft session; the browser is redirected to the hosted Idswyft page.
-6. Complete the Sandbox flow and return to LocalBuddy. The page polls `GET /api/users/me/kyc/status` and displays the normalized result.
+5. Accept the consent and start verification. LocalBuddy backend creates the Idswyft session and the hosted Idswyft flow renders directly inside an embedded iframe on the page.
+6. Complete the verification flow inside the iframe. On completion, Idswyft posts `VERIFICATION_COMPLETE` to the parent window; LocalBuddy refreshes `GET /api/users/me/kyc/status`, closes the iframe, and displays the normalized result.
 
 ## 4. Local development – LocalBuddyMobile (Expo WebView)
 
-The supplied `LocalBuddyMobile` app is a WebView shell for the same LocalBuddy website. It does not contain a second independent copy of the website UI. Therefore, the eKYC page and its translations are shared with the web version; the mobile shell additionally requests native camera permission when the user opens the eKYC page.
+The supplied `LocalBuddyMobile` app is a WebView shell for the same LocalBuddy website. It shares the embedded iframe eKYC page and translations with the web version. In `LocalBuddyMobile/src/app/index.tsx`, the WebView enables inline media playback and media capture permission grants, and handles the `LOCALBUDDY_EKYC_CAMERA_PERMISSION` postMessage bridge (requesting native camera permission on Android and dispatching `localbuddy-native-camera-permission` back to the page). `LocalBuddyMobile/app.json` declares Android `CAMERA` and iOS `NSCameraUsageDescription` / `NSMicrophoneUsageDescription` / `NSPhotoLibraryUsageDescription`.
 
-Set `LocalBuddyMobile/.env` using the correct address for the device:
+> **Important — Camera (`getUserMedia`) requires HTTPS on physical phones:**
+> Mobile browsers and WebViews only allow `navigator.mediaDevices.getUserMedia()` in secure contexts (`https://` or `localhost`). Testing with `http://<LAPTOP_LAN_IP>:5173` or `http://<LAPTOP_LAN_IP>` will **not** enable the camera inside the eKYC iframe on a physical phone.
+> To test camera capture on a real Android/iOS device during development:
+> 1. Expose **both** LocalBuddy FE (`5173`) and Idswyft over HTTPS tunnels (e.g. `cloudflared tunnel --url ...` or `ngrok http ...`).
+> 2. Set `EXPO_PUBLIC_WEB_URL` in `LocalBuddyMobile/.env` to the HTTPS LocalBuddy FE tunnel URL.
+> 3. Set `IDSWYFT_FRONTEND_URL` in `BE/.env` to the HTTPS Idswyft tunnel URL (keep `IDSWYFT_BASE_URL` pointing to your local Idswyft origin for server-to-server calls).
+> 4. Add the HTTPS LocalBuddy FE tunnel origin to `LOCALBUDDY_ORIGINS` on Idswyft (for CSP `frame-ancestors`) and to `CLIENT_URL` on LocalBuddy BE.
 
-- Android emulator on the same PC: `EXPO_PUBLIC_WEB_URL=http://10.0.2.2:5173`
-- Physical Android/iPhone on the same Wi-Fi: `EXPO_PUBLIC_WEB_URL=http://<LAPTOP_LAN_IP>:5173`
+Set `LocalBuddyMobile/.env` using the appropriate URL:
+
+- Android emulator on the same PC (non-camera UI checks): `EXPO_PUBLIC_WEB_URL=http://10.0.2.2:5173`
+- Physical Android/iPhone with live camera eKYC: `EXPO_PUBLIC_WEB_URL=https://<your-fe-tunnel-domain>`
 - Production app: `EXPO_PUBLIC_WEB_URL=https://<your-localbuddy-frontend-domain>`
 
-For a physical phone on Wi-Fi, also set `IDSWYFT_FRONTEND_URL=http://<LAPTOP_LAN_IP>` in `BE/.env`, because the phone cannot resolve the laptop's `localhost`. Keep `IDSWYFT_BASE_URL=http://localhost` for the backend-to-Idswyft API request from the laptop. The Idswyft Docker port 80 and LocalBuddy ports 3001/5173 must be reachable on the local network; allow them through Windows Firewall only on a trusted private network.
-
-Run `npx expo start -c` inside `LocalBuddyMobile/`. The app asks for camera permission only when the eKYC page is opened. The app config declares Android camera and iOS camera/photo-library usage descriptions. Native permission/config changes require a new native build; Expo Go may not fully reflect app-specific native config.
+Run `npx expo start -c` inside `LocalBuddyMobile/`. Native permission changes in `app.json` require rebuilding the native app (`npx expo prebuild` / EAS Build); Expo Go may not reflect app-specific native config.
 
 ## 5. Production
 
 - Deploy Idswyft at a public HTTPS origin that the LocalBuddy backend and end-user devices can reach.
+- Set `LOCALBUDDY_ORIGINS` on the Idswyft frontend container to your production LocalBuddy web origin(s) (e.g. `https://localbuddy.example.com`) so CSP `frame-ancestors` permits embedding.
 - Set `IDSWYFT_BASE_URL` and `IDSWYFT_FRONTEND_URL` to that HTTPS Idswyft origin on the LocalBuddy backend host.
 - Use a production API key and `IDSWYFT_SANDBOX=false`. The backend rejects sandbox configuration in production/Render.
 - Set `VITE_API_URL` to the deployed LocalBuddy backend URL ending in `/api`; rebuild and redeploy the frontend after changing it.

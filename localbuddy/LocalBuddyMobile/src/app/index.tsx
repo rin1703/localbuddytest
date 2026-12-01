@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   BackHandler,
   Linking,
+  PermissionsAndroid,
   Platform,
   Pressable,
   StyleSheet,
@@ -10,7 +11,10 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import WebView, { type WebViewNavigation } from "react-native-webview";
+import WebView, {
+  type WebViewMessageEvent,
+  type WebViewNavigation,
+} from "react-native-webview";
 
 const WEB_URL = process.env.EXPO_PUBLIC_WEB_URL?.trim();
 
@@ -42,6 +46,51 @@ export default function WebScreen() {
     return false;
   }, []);
 
+  const onMessage = useCallback(async (event: WebViewMessageEvent) => {
+    let payload: { type?: string } | null = null;
+    try {
+      payload = JSON.parse(event.nativeEvent.data);
+    } catch {
+      return;
+    }
+
+    if (payload?.type !== "LOCALBUDDY_EKYC_CAMERA_PERMISSION") return;
+
+    let granted = false;
+    try {
+      if (Platform.OS === "android") {
+        const alreadyGranted = await PermissionsAndroid.check(
+          PermissionsAndroid.PERMISSIONS.CAMERA,
+        );
+        if (alreadyGranted) {
+          granted = true;
+        } else {
+          const result = await PermissionsAndroid.request(
+            PermissionsAndroid.PERMISSIONS.CAMERA,
+            {
+              title: "Quyền truy cập Camera",
+              message:
+                "LocalBuddy cần quyền camera để chụp giấy tờ và ảnh chân dung khi xác minh eKYC.",
+              buttonPositive: "Cho phép",
+              buttonNegative: "Từ chối",
+            },
+          );
+          granted = result === PermissionsAndroid.RESULTS.GRANTED;
+        }
+      } else {
+        // On iOS, WKWebView prompts for camera access natively via NSCameraUsageDescription
+        // when the embedded Idswyft page calls getUserMedia().
+        granted = true;
+      }
+    } catch {
+      granted = false;
+    }
+
+    webRef.current?.injectJavaScript(
+      `window.dispatchEvent(new CustomEvent("localbuddy-native-camera-permission", { detail: { granted: ${granted ? "true" : "false"} } })); true;`,
+    );
+  }, []);
+
   const retry = () => {
     setError(false);
     setLoading(true);
@@ -66,12 +115,16 @@ export default function WebScreen() {
         originWhitelist={["*"]}
         onShouldStartLoadWithRequest={shouldLoad}
         onNavigationStateChange={onNavChange}
+        onMessage={onMessage}
         onLoadStart={() => setLoading(true)}
         onLoadEnd={() => setLoading(false)}
         onError={() => setError(true)}
         onHttpError={(e) => e.nativeEvent.statusCode >= 500 && setError(true)}
         javaScriptEnabled
         domStorageEnabled
+        allowsInlineMediaPlayback
+        mediaPlaybackRequiresUserAction={false}
+        mediaCapturePermissionGrantType="grant"
         mixedContentMode="always"
         allowsBackForwardNavigationGestures
       />

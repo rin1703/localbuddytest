@@ -23,15 +23,15 @@ ARG VITE_API_URL
 COPY . .
 # Remove cloud .env.production so Docker builds use same-origin API (nginx proxy)
 RUN rm -f .env.production
-# Build shared workspace first so backend can resolve @idswyft/shared
-RUN npm run build --workspace=@idswyft/shared
-
-# Build frontend and backend
-RUN npm run build
+# Build frontend workspace (stage-1 only serves /app/frontend/dist)
+RUN npm run build --workspace=idswyft-frontend
 
 # Serve with nginx (non-root)
 FROM nginxinc/nginx-unprivileged:alpine
+# Space-separated origins permitted in CSP frame-ancestors (dev default; override at runtime for production, e.g. https://localbuddy.example.com)
+ENV LOCALBUDDY_ORIGINS="http://localhost:5173"
+ENV NGINX_ENVSUBST_FILTER="^LOCALBUDDY_ORIGINS$"
 COPY --from=build /app/frontend/dist /usr/share/nginx/html
-COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
+COPY frontend/nginx.conf /etc/nginx/templates/default.conf.template
 EXPOSE 8080
 CMD ["nginx", "-g", "daemon off;"]

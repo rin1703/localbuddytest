@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import {
   ShieldCheck,
@@ -7,7 +7,6 @@ import {
   Clock3,
   XCircle,
   AlertCircle,
-  ExternalLink,
   RefreshCw,
   ArrowLeft,
 } from "lucide-react";
@@ -33,20 +32,39 @@ export default function LocalSafetyEKYC() {
   const [starting, setStarting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
+  const [frameUrl, setFrameUrl] = useState("");
+  const [frameHeight, setFrameHeight] = useState(520);
   const observedKycStatus = useRef("Not Started");
 
-  function applyStatus(data) {
+  const applyStatus = useCallback((data) => {
     const nextStatus = data.kycStatus || "Not Started";
     const statusChanged = observedKycStatus.current !== nextStatus;
     observedKycStatus.current = nextStatus;
     setKycStatus(nextStatus);
     setRole(data.role || "local");
     setVerification(data.verification || null);
+    if (nextStatus !== "Pending") {
+      setFrameUrl("");
+    }
     setError("");
     if (statusChanged) {
+      try {
+        const raw = localStorage.getItem("lb_user");
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.user && !parsed.fullName) {
+            parsed.user.kycStatus = nextStatus;
+          } else if (parsed && typeof parsed === "object") {
+            parsed.kycStatus = nextStatus;
+          }
+          localStorage.setItem("lb_user", JSON.stringify(parsed));
+        }
+      } catch {
+        // ignore storage parse error
+      }
       window.dispatchEvent(new Event("lb-auth-change"));
     }
-  }
+  }, []);
 
   async function requestNativeCameraPermission() {
     const bridge = window.ReactNativeWebView;
@@ -71,7 +89,7 @@ export default function LocalSafetyEKYC() {
     });
   }
 
-  async function refreshStatus(showSpinner = false) {
+  const refreshStatus = useCallback(async (showSpinner = false) => {
     if (showSpinner) setRefreshing(true);
     try {
       const { data } = await api.get("/users/me/kyc/status");
@@ -82,38 +100,45 @@ export default function LocalSafetyEKYC() {
       setLoading(false);
       if (showSpinner) setRefreshing(false);
     }
-  }
+  }, [applyStatus, t]);
 
   useEffect(() => {
-    let active = true;
-    let timer;
+    refreshStatus(false);
+  }, [refreshStatus]);
 
-    const load = async () => {
-      try {
-        const { data } = await api.get("/users/me/kyc/status");
-        if (!active) return;
-        applyStatus(data);
-        if (data.kycStatus !== "Pending" && timer) {
-          window.clearInterval(timer);
-          timer = null;
-        }
-      } catch (requestError) {
-        if (active) {
-          setError(requestError.response?.data?.message || t("loadError"));
-        }
-      } finally {
-        if (active) setLoading(false);
+  useEffect(() => {
+    if (kycStatus !== "Pending") return undefined;
+    const timer = window.setInterval(() => {
+      refreshStatus(false);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [kycStatus, refreshStatus]);
+
+  useEffect(() => {
+    if (!frameUrl) return undefined;
+
+    let expectedOrigin = "";
+    try {
+      expectedOrigin = new URL(frameUrl).origin;
+    } catch {
+      return undefined;
+    }
+
+    const onMessage = (event) => {
+      if (event.origin !== expectedOrigin) return;
+      if (event.data?.type === "IDSWYFT_RESIZE" && typeof event.data.height === "number") {
+        const clamped = Math.max(380, Math.min(680, Math.ceil(event.data.height) + 8));
+        setFrameHeight(clamped);
+        return;
       }
+      if (event.data?.type !== "VERIFICATION_COMPLETE") return;
+      // Treat postMessage strictly as a notification to refresh from our backend.
+      refreshStatus(true);
     };
 
-    load();
-    timer = window.setInterval(load, 15000);
-
-    return () => {
-      active = false;
-      if (timer) window.clearInterval(timer);
-    };
-  }, [t]);
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [frameUrl, refreshStatus]);
 
   async function startVerification() {
     if (!consent || starting) return;
@@ -134,20 +159,19 @@ export default function LocalSafetyEKYC() {
         throw new Error(t("startError"));
       }
 
-      // Idswyft returns the user to this page after the hosted flow.
-      const returnUrl = new URL("/local-safety-ekyc", window.location.origin);
-      returnUrl.searchParams.set("kyc_return", "1");
-      const requestedReturnTo = location.state?.returnTo || new URLSearchParams(location.search).get("returnTo");
-      if (requestedReturnTo?.startsWith("/") && !requestedReturnTo.startsWith("//")) {
-        returnUrl.searchParams.set("returnTo", requestedReturnTo);
-      }
-
       const hostedUrl = new URL(data.verificationUrl);
-      hostedUrl.searchParams.set("redirect_url", returnUrl.toString());
+      hostedUrl.searchParams.set("embed", "true");
+      hostedUrl.searchParams.set("theme", "light");
 
-      window.location.assign(hostedUrl.toString());
+      applyStatus({
+        kycStatus: data.kycStatus || "Pending",
+        role,
+        verification: data.verification || null,
+      });
+      setFrameUrl(hostedUrl.toString());
     } catch (requestError) {
       setError(requestError.response?.data?.message || requestError.message || t("startError"));
+    } finally {
       setStarting(false);
     }
   }
@@ -187,7 +211,7 @@ export default function LocalSafetyEKYC() {
       </Link>
 
       <div className="mx-auto max-w-4xl">
-        {(location.state?.verificationRequired || new URLSearchParams(location.search).get("kyc_return") === "1") && !isVerified && (
+        {location.state?.verificationRequired && !isVerified && (
           <div className="mb-4 rounded-xl bg-amber-50 p-4 text-sm text-amber-900" role="alert">
             {t("travelerVerificationRequired")}
           </div>
@@ -269,7 +293,35 @@ export default function LocalSafetyEKYC() {
                   {error}
                 </p>
               )}
-              {!isVerified && kycStatus !== "Manual Review" && (
+              {kycStatus === "Pending" && frameUrl && (
+                <div className="mt-6 border-t border-slate-100 pt-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-slate-500">
+                      {t("embeddedNotice")}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-light inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
+                      disabled={starting}
+                      onClick={startVerification}
+                    >
+                      <RefreshCw size={14} className={starting ? "animate-spin" : ""} />
+                      {starting ? t("starting") : t("restartVerification")}
+                    </button>
+                  </div>
+                  <iframe
+                    key={frameUrl}
+                    src={frameUrl}
+                    allow="camera; microphone; fullscreen"
+                    title="eKYC"
+                    scrolling="no"
+                    style={{ height: `${frameHeight}px` }}
+                    className="w-full overflow-hidden border-0 bg-white transition-[height] duration-200"
+                  />
+                </div>
+              )}
+
+              {!isVerified && kycStatus !== "Manual Review" && !(kycStatus === "Pending" && frameUrl) && (
                 <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-5">
                   <h3 className="font-extrabold text-navy">{t("whatToPrepareTitle")}</h3>
                   <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-6 text-slate-700">
@@ -288,13 +340,17 @@ export default function LocalSafetyEKYC() {
                     <span>{t("consent")}</span>
                   </label>
 
+                  <p className="mt-3 text-xs text-slate-500">
+                    {t("embeddedNotice")}
+                  </p>
+
                   <button
                     type="button"
-                    className="btn-primary mt-5 inline-flex items-center gap-2"
+                    className="btn-primary mt-4 inline-flex items-center gap-2"
                     disabled={!consent || starting}
                     onClick={startVerification}
                   >
-                    <ExternalLink size={17} />
+                    <ShieldCheck size={17} />
                     {starting ? t("starting") : kycStatus === "Pending" ? t("restartVerification") : t("startVerification")}
                   </button>
                 </div>

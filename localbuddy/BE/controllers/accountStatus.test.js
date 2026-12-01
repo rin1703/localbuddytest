@@ -150,7 +150,7 @@ test("complete Traveler accounts require identity verification before API access
   assert.equal(called, false);
 });
 
-test("incomplete accounts can access the eKYC completion API", async (t) => {
+test("incomplete accounts can access Idswyft eKYC initialize API but not legacy demo endpoint", async (t) => {
   t.mock.method(jwt, "verify", () => ({ id: "user-1" }));
   t.mock.method(User, "findById", async () => ({
     _id: "user-1",
@@ -165,8 +165,8 @@ test("incomplete accounts can access the eKYC completion API", async (t) => {
     {
       headers: { authorization: "Bearer token" },
       baseUrl: "/api/users",
-      path: "/me/kyc-demo/complete",
-      method: "PATCH",
+      path: "/me/kyc/initialize",
+      method: "POST",
     },
     res,
     () => { called = true; },
@@ -174,6 +174,22 @@ test("incomplete accounts can access the eKYC completion API", async (t) => {
 
   assert.equal(res.statusCode, 200);
   assert.equal(called, true);
+
+  const legacyRes = response();
+  let legacyCalled = false;
+  await protect(
+    {
+      headers: { authorization: "Bearer token" },
+      baseUrl: "/api/users",
+      path: "/me/kyc-demo/complete",
+      method: "PATCH",
+    },
+    legacyRes,
+    () => { legacyCalled = true; },
+  );
+
+  assert.equal(legacyRes.statusCode, 403);
+  assert.equal(legacyCalled, false);
 });
 
 test("verified and complete accounts can access protected feature APIs", async (t) => {

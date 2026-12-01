@@ -8,6 +8,8 @@ import { ActiveLivenessCapture } from '../components/liveness/ActiveLivenessCapt
 import type { LivenessMetadata } from '../hooks/useActiveLiveness';
 import { resolveThemeVars } from '../components/verification/theme';
 import type { PageBuilderConfig } from '../components/verification/types';
+import { DualDocumentUpload } from '../components/verification/DualDocumentUpload';
+import { validateDocumentImageFile } from '../utils/documentImageValidator';
 
 // ─── Design system CSS (v2 — technical editorial) ─────────────────────────
 const css = `
@@ -24,18 +26,18 @@ const css = `
 `;
 
 // ─── Step definitions ───────────────────────────────────────────────────────
-const FULL_STEP_LABELS = ['Front ID', 'Back ID', 'Checking', 'Live Photo', 'Complete'];
-const FULL_VOICE_STEP_LABELS = ['Front ID', 'Back ID', 'Checking', 'Live Photo', 'Voice', 'Complete'];
-const DOCUMENT_ONLY_STEP_LABELS = ['Front ID', 'Back ID', 'Checking', 'Complete'];
-const IDENTITY_STEP_LABELS = ['Front ID', 'Checking', 'Live Photo', 'Complete'];
-const AGE_ONLY_STEP_LABELS = ['Upload ID', 'Complete'];
+const FULL_STEP_LABELS = ['Giấy tờ', 'Kiểm tra', 'Khuôn mặt', 'Hoàn tất'];
+const FULL_VOICE_STEP_LABELS = ['Giấy tờ', 'Kiểm tra', 'Khuôn mặt', 'Giọng nói', 'Hoàn tất'];
+const DOCUMENT_ONLY_STEP_LABELS = ['Giấy tờ', 'Kiểm tra', 'Hoàn tất'];
+const IDENTITY_STEP_LABELS = ['Giấy tờ', 'Kiểm tra', 'Khuôn mặt', 'Hoàn tất'];
+const AGE_ONLY_STEP_LABELS = ['Giấy tờ', 'Hoàn tất'];
 // Passport in document_only mode: front scan → done
-const PASSPORT_DOC_ONLY_STEP_LABELS = ['Front ID', 'Checking', 'Complete'];
+const PASSPORT_DOC_ONLY_STEP_LABELS = ['Giấy tờ', 'Kiểm tra', 'Hoàn tất'];
 
 // ─── Types ──────────────────────────────────────────────────────────────────
-type Screen = 'front' | 'back' | 'checking' | 'live' | 'voice' | 'done';
-const SCREENS: Screen[] = ['front', 'back', 'checking', 'live', 'voice', 'done'];
-const SCREEN_IDX = { front: 0, back: 1, checking: 2, live: 3, voice: 4, done: 5 } as const;
+type Screen = 'front' | 'checking' | 'live' | 'voice' | 'done';
+const SCREENS: Screen[] = ['front', 'checking', 'live', 'voice', 'done'];
+const SCREEN_IDX = { front: 0, checking: 1, live: 2, voice: 3, done: 4 } as const;
 
 // ─── Sub-Components ─────────────────────────────────────────────────────────
 
@@ -105,119 +107,6 @@ const PrimaryBtn: React.FC<{
     {children}
   </button>
 );
-
-/* ID Card Viewfinder — v2 capture-frame (solid border, accent corner marks) */
-const IDViewfinder: React.FC<{
-  variant: 'front' | 'back'; processing: boolean; processingLabel: string;
-  previewUrl?: string | null;
-}> = ({ variant, processing, processingLabel, previewUrl }) => {
-  // Corner marks: position + which two borders to show (sharp, no radius)
-  const corners = [
-    { top: 12, left: 12, bw: '2px 0 0 2px' },
-    { top: 12, right: 12, bw: '2px 2px 0 0' },
-    { bottom: 12, left: 12, bw: '0 0 2px 2px' },
-    { bottom: 12, right: 12, bw: '0 2px 2px 0' },
-  ];
-
-  return (
-    <div style={{
-      width: '100%', aspectRatio: '1.586',
-      border: '1px solid var(--ink)', background: 'var(--panel)',
-      position: 'relative', overflow: 'hidden',
-      flexShrink: 0, marginBottom: 18,
-    }}>
-      {/* Inner card mock or preview image */}
-      {previewUrl ? (
-        <img src={previewUrl} alt="Document preview" style={{
-          position: 'absolute', inset: 16,
-          objectFit: 'cover', width: 'calc(100% - 32px)', height: 'calc(100% - 32px)',
-        }} />
-      ) : (
-        <div style={{
-          position: 'absolute', inset: 16,
-          background: 'var(--rule)', padding: '13px 15px',
-          display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-        }}>
-          {variant === 'front' ? (
-            <>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div style={{ width: 30, height: 22, background: 'var(--mid)', opacity: 0.35 }} />
-                <div style={{ width: 38, height: 38, borderRadius: '50%', background: 'var(--rule-strong, var(--rule))', opacity: 0.3 }} />
-              </div>
-              <div>
-                <div style={{ height: 5, background: 'var(--soft)', opacity: 0.25, width: '62%', marginBottom: 8 }} />
-                <div style={{ height: 5, background: 'var(--soft)', opacity: 0.25, width: '42%' }} />
-              </div>
-              <div>
-                <div style={{ height: 4, background: 'var(--accent)', opacity: 0.15, width: '90%', marginBottom: 4 }} />
-                <div style={{ height: 4, background: 'var(--accent)', opacity: 0.15, width: '85%' }} />
-              </div>
-            </>
-          ) : (
-            <>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, flex: 1, justifyContent: 'center' }}>
-                {Array.from({ length: 16 }).map((_, i) => (
-                  <div key={i} style={{
-                    height: i % 4 === 0 ? 6 : i % 2 === 0 ? 4 : 3,
-                    background: 'var(--accent)', opacity: 0.18,
-                    width: `${48 + Math.abs(Math.sin(i * 1.3)) * 38}%`,
-                  }} />
-                ))}
-              </div>
-              <div style={{ marginTop: 8 }}>
-                {[0, 1, 2].map(i => (
-                  <div key={i} style={{ height: 4, background: 'var(--accent)', opacity: 0.15, width: `${90 - i * 5}%`, marginBottom: 4 }} />
-                ))}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Corner marks — accent color, sharp edges */}
-      {corners.map((c, i) => (
-        <div key={i} style={{
-          position: 'absolute', width: 22, height: 22,
-          borderStyle: 'solid', borderColor: 'var(--accent)',
-          borderWidth: c.bw,
-          ...(c.top !== undefined && { top: c.top }),
-          ...(c.bottom !== undefined && { bottom: c.bottom }),
-          ...(c.left !== undefined && { left: c.left }),
-          ...(c.right !== undefined && { right: c.right }),
-        } as React.CSSProperties} />
-      ))}
-
-      {/* Scan line */}
-      {!processing && (
-        <div style={{
-          position: 'absolute', left: 12, right: 12, height: 1,
-          background: 'var(--accent)',
-          animation: 'scan 2s ease-in-out infinite',
-        }} />
-      )}
-
-      {/* Processing overlay */}
-      {processing && (
-        <div style={{
-          position: 'absolute', inset: 0, background: 'rgba(11,11,13,0.88)',
-          backdropFilter: 'blur(3px)',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12,
-        }}>
-          <div style={{
-            width: 46, height: 46, border: '2px solid var(--rule)',
-            borderTopColor: 'var(--accent)', borderRadius: '50%',
-            animation: 'spin 0.8s linear infinite',
-          }} />
-          <span style={{
-            fontFamily: 'var(--mono)', fontSize: 11,
-            color: 'var(--accent)', letterSpacing: '0.18em',
-            animation: 'blink 1.4s ease infinite',
-          }}>{processingLabel}</span>
-        </div>
-      )}
-    </div>
-  );
-};
 
 /* Ambient decoration — v2: subtle rule-colored lines instead of glow */
 const AmbientGlow: React.FC = () => (
@@ -358,6 +247,9 @@ const MobileVerificationPage: React.FC = () => {
   const verificationMode = searchParams.get('verification_mode') as 'full' | 'document_only' | 'identity' | 'age_only' | null;
   const ageThreshold = searchParams.get('age_threshold') ? parseInt(searchParams.get('age_threshold')!, 10) : undefined;
   const redirectUrl = sanitizeRedirectUrl(searchParams.get('redirect_url') || '');
+  const isEmbedded = typeof window !== 'undefined' && window.parent !== window;
+  const embedMode = searchParams.get('embed') === 'true' || isEmbedded;
+  const theme = (searchParams.get('theme') as 'light' | 'dark') || (embedMode ? 'light' : 'dark');
   const isAgeOnly = verificationMode === 'age_only';
   const isDocumentOnly = verificationMode === 'document_only';
   const isIdentity = verificationMode === 'identity';
@@ -374,11 +266,13 @@ const MobileVerificationPage: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [documentType, setDocumentType] = useState('national_id');
 
-  // File state
+  // File state (front & back selected independently before unified verification)
   const [frontFile, setFrontFile] = useState<File | null>(null);
   const [frontPreviewUrl, setFrontPreviewUrl] = useState<string | null>(null);
+  const [frontError, setFrontError] = useState<string | null>(null);
   const [backFile, setBackFile] = useState<File | null>(null);
   const [backPreviewUrl, setBackPreviewUrl] = useState<string | null>(null);
+  const [backError, setBackError] = useState<string | null>(null);
   const [selfieFile, setSelfieFile] = useState<File | null>(null);
   const [selfiePreviewUrl, setSelfiePreviewUrl] = useState<string | null>(null);
 
@@ -427,6 +321,34 @@ const MobileVerificationPage: React.FC = () => {
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const screen: Screen = SCREENS[screenIdx];
+
+  // ── Sync light/dark theme + auto-height postMessage when embedded ───────
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!embedMode || window.parent === window) return;
+    let lastSent = 0;
+    const postHeight = () => {
+      const target = document.getElementById('root')?.firstElementChild as HTMLElement | null;
+      const h = Math.ceil(target ? target.getBoundingClientRect().height : document.body?.offsetHeight || 0);
+      if (h > 0 && Math.abs(h - lastSent) > 2) {
+        lastSent = h;
+        window.parent.postMessage({ type: 'IDSWYFT_RESIZE', height: h }, '*');
+      }
+    };
+    postHeight();
+    const ro = new ResizeObserver(postHeight);
+    const rootChild = document.getElementById('root')?.firstElementChild;
+    if (rootChild) ro.observe(rootChild);
+    else if (document.body) ro.observe(document.body);
+    const iv = window.setInterval(postHeight, 500);
+    return () => {
+      ro.disconnect();
+      window.clearInterval(iv);
+    };
+  }, [embedMode, screenIdx, loading, showActiveLiveness]);
 
   // ── Cleanup + camera support check ──────────────────────────────────────
   useEffect(() => {
@@ -561,15 +483,40 @@ const MobileVerificationPage: React.FC = () => {
     }
   };
 
-  // ── Step: Upload front document ────────────────────────────────────────
-  const handleFrontSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  // ── Step: Unified document selection (Front & Back independent) ────────
+  const requiresBackInput = !isAgeOnly && !isIdentity && documentType !== 'passport';
+
+  const handleFrontSelectFile = useCallback((file: File) => {
     if (frontPreviewUrl) URL.revokeObjectURL(frontPreviewUrl);
     setFrontFile(file);
     setFrontPreviewUrl(URL.createObjectURL(file));
+    setFrontError(null);
     setStepError(null);
-  };
+  }, [frontPreviewUrl]);
+
+  const handleFrontRemove = useCallback(() => {
+    if (frontPreviewUrl) URL.revokeObjectURL(frontPreviewUrl);
+    setFrontFile(null);
+    setFrontPreviewUrl(null);
+    setFrontError(null);
+    setStepError(null);
+  }, [frontPreviewUrl]);
+
+  const handleBackSelectFile = useCallback((file: File) => {
+    if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
+    setBackFile(file);
+    setBackPreviewUrl(URL.createObjectURL(file));
+    setBackError(null);
+    setStepError(null);
+  }, [backPreviewUrl]);
+
+  const handleBackRemove = useCallback(() => {
+    if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
+    setBackFile(null);
+    setBackPreviewUrl(null);
+    setBackError(null);
+    setStepError(null);
+  }, [backPreviewUrl]);
 
   // ── Guided camera callbacks ─────────────────────────────────────────────
   const openCamera = useCallback((variant: 'front' | 'back') => {
@@ -580,16 +527,11 @@ const MobileVerificationPage: React.FC = () => {
   const handleCameraCapture = useCallback((file: File) => {
     setShowCamera(false);
     if (cameraVariant === 'front') {
-      if (frontPreviewUrl) URL.revokeObjectURL(frontPreviewUrl);
-      setFrontFile(file);
-      setFrontPreviewUrl(URL.createObjectURL(file));
+      handleFrontSelectFile(file);
     } else {
-      if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
-      setBackFile(file);
-      setBackPreviewUrl(URL.createObjectURL(file));
+      handleBackSelectFile(file);
     }
-    setStepError(null);
-  }, [cameraVariant, frontPreviewUrl, backPreviewUrl]);
+  }, [cameraVariant, handleFrontSelectFile, handleBackSelectFile]);
 
   const handleCameraClose = useCallback(() => {
     setShowCamera(false);
@@ -598,8 +540,7 @@ const MobileVerificationPage: React.FC = () => {
   const handleCameraFallback = useCallback(() => {
     setShowCamera(false);
     setCameraSupported(false);
-    // Auto-click the hidden file input as fallback
-    const inputId = cameraVariant === 'front' ? 'mv-front-upload' : 'mv-back-upload';
+    const inputId = cameraVariant === 'front' ? 'doc-input-front' : 'doc-input-back';
     setTimeout(() => document.getElementById(inputId)?.click(), 100);
   }, [cameraVariant]);
 
@@ -622,204 +563,130 @@ const MobileVerificationPage: React.FC = () => {
     setTimeout(() => document.getElementById('mv-selfie-upload')?.click(), 100);
   }, []);
 
-  const uploadFront = async () => {
-    if (!frontFile || !verificationId || !token) return;
-    setIsProcessing(true);
-    setStepError(null);
-    try {
-      const fd = new FormData();
-      fd.append('document_type', documentType);
-      fd.append('document', frontFile);
-      const res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/front-document`, {
-        method: 'POST', headers: { 'X-Handoff-Token': token }, body: fd,
-      });
-      if (!res.ok) {
-        const e = await res.json().catch(() => ({} as any));
-        // Already terminal (e.g. rejected in a previous step) — show the result
-        // screen with Try Again instead of a dead-end error (#53).
-        if ((res.status === 409 || ['failed', 'manual_review'].includes(e?.final_result))
-            && await showResultIfTerminal(verificationId)) {
-          return;
-        }
-        throw new Error(e.message || 'Upload failed');
-      }
-      if (!mountedRef.current) return;
-      const data = await res.json().catch(() => null);
+  const verifyDocuments = async () => {
+    if (isProcessing || !frontFile || !verificationId || !token) return;
+    if (requiresBackInput && !backFile) return;
 
-      // A gate rejection is terminal (the session moves to HARD_REJECTED), so
-      // retaking the same step just hits the 409 guard on the next upload. Show
-      // the result screen with Try Again — a full /restart — instead of prompting
-      // a doomed retake (#53).
-      if (data?.final_result === 'failed' || data?.final_result === 'manual_review') {
-        if (await showResultIfTerminal(verificationId)) return;
-      }
-      // Non-terminal rejection (retakeable): let the user retake the photo.
-      if (data?.rejection_reason) {
-        setStepError(data.message || 'The photo of your ID is not clear enough. Please retake it in good lighting.');
-        setFrontFile(null);
-        if (frontPreviewUrl) URL.revokeObjectURL(frontPreviewUrl);
-        setFrontPreviewUrl(null);
+    setIsProcessing(true);
+    setFrontError(null);
+    setBackError(null);
+    setStepError(null);
+
+    try {
+      // Pre-validate BOTH images locally so errors stay isolated to the failing side
+      const frontCheck = await validateDocumentImageFile(frontFile, 'Mặt trước');
+      const backCheck = requiresBackInput && backFile
+        ? await validateDocumentImageFile(backFile, 'Mặt sau')
+        : { valid: true };
+
+      if (!frontCheck.valid || !backCheck.valid) {
+        if (!mountedRef.current) return;
+        setFrontError(frontCheck.valid ? null : (frontCheck.error || 'Ảnh mặt trước chưa đạt yêu cầu.'));
+        setBackError(backCheck.valid ? null : (backCheck.error || 'Ảnh mặt sau chưa đạt yêu cầu.'));
         return;
       }
 
-      // Age-only mode: front-document response includes final result directly
+      let res: Response;
+      if (requiresBackInput && backFile) {
+        const fd = new FormData();
+        fd.append('document_type', documentType);
+        fd.append('frontDocument', frontFile);
+        fd.append('backDocument', backFile);
+        res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/documents`, {
+          method: 'POST', headers: { 'X-Handoff-Token': token }, body: fd,
+        });
+      } else {
+        const fd = new FormData();
+        fd.append('document_type', documentType);
+        fd.append('document', frontFile);
+        res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/front-document`, {
+          method: 'POST', headers: { 'X-Handoff-Token': token }, body: fd,
+        });
+      }
+
+      const data = await res.json().catch(() => ({} as any));
+      if (!mountedRef.current) return;
+
+      if (!res.ok) {
+        if (data?.side_errors) {
+          setFrontError(data.side_errors.front || null);
+          setBackError(data.side_errors.back || null);
+          return;
+        }
+        if ((res.status === 409 || ['failed', 'manual_review'].includes(data?.final_result))
+            && await showResultIfTerminal(verificationId)) {
+          return;
+        }
+        throw new Error(data?.message || 'Không thể xác minh giấy tờ. Vui lòng thử lại.');
+      }
+
       if (isAgeOnly && data?.age_verification) {
         showFinalResult(data);
         return;
       }
 
-      // Identity mode or passport: skip back doc — go to checking, then live capture
-      const backSkipped = isIdentity || data?.detected_document_type === 'passport' || data?.requires_back === false;
-      if (backSkipped) {
-        setSkipBack(true);
-        setScreenIdx(SCREEN_IDX.checking);
-        pollFrontOCRForIdentity(0);
+      if (data?.final_result === 'failed' || data?.final_result === 'manual_review' || data?.final_result === 'verified') {
+        showFinalResult(data);
         return;
       }
 
-      // Normal flow: move to back ID and poll OCR in background
-      setScreenIdx(SCREEN_IDX.back);
-      pollFrontOCR(0);
+      if (data?.rejection_reason) {
+        if (data.side_errors?.front) setFrontError(data.side_errors.front);
+        if (data.side_errors?.back) setBackError(data.side_errors.back);
+        if (!data.side_errors) {
+          setStepError(data.message || 'Xác minh giấy tờ chưa đạt yêu cầu. Vui lòng chụp lại rõ nét.');
+        }
+        return;
+      }
+
+      const backSkipped = !requiresBackInput || data?.detected_document_type === 'passport' || data?.requires_back === false;
+      if (backSkipped) setSkipBack(true);
+
+      // Only transition to Liveness when backend explicitly confirms AWAITING_LIVE
+      if (data?.status === 'AWAITING_LIVE') {
+        setScreenIdx(SCREEN_IDX.live);
+        return;
+      }
+
+      setScreenIdx(SCREEN_IDX.checking);
+      pollDocumentCompletion(0);
     } catch (err: any) {
-      if (mountedRef.current) setStepError(err.message);
+      if (mountedRef.current) {
+        setStepError(err?.message || 'Lỗi kết nối khi xác minh giấy tờ. Vui lòng thử lại.');
+      }
     } finally {
       if (mountedRef.current) setIsProcessing(false);
     }
   };
 
-  // ── Poll front OCR ─────────────────────────────────────────────────────
-  const pollFrontOCR = async (attempt: number) => {
+  // ── Poll until backend confirms documents verified & ready for Liveness ──
+  const pollDocumentCompletion = async (attempt: number) => {
     if (!verificationId || !token || !mountedRef.current) return;
-    if (attempt >= 60) { setStepError('OCR timed out. Please try again.'); return; }
-    try {
-      const data = await apiGet(`/api/v2/verify/${verificationId}/status`);
-      if (!mountedRef.current) return;
-      if (data.ocr_data && Object.keys(data.ocr_data).length > 0) {
-        // OCR complete — user can now upload back
-        return;
-      }
-      if (data.final_result === 'failed' || data.final_result === 'manual_review') { showFinalResult(data); return; }
-      setTimeout(() => pollFrontOCR(attempt + 1), 2000);
-    } catch {
-      if (mountedRef.current) setTimeout(() => pollFrontOCR(attempt + 1), 2000);
+    if (attempt >= 60) {
+      setStepError('Quá thời gian chờ xác minh giấy tờ. Vui lòng thử lại.');
+      setScreenIdx(SCREEN_IDX.front);
+      return;
     }
-  };
 
-  // ── Poll front OCR for back-skip modes (identity/passport — skip back doc) ──
-  const pollFrontOCRForIdentity = async (attempt: number) => {
-    if (!verificationId || !token || !mountedRef.current) return;
-    if (attempt >= 60) { setStepError('OCR timed out. Please try again.'); return; }
+    if (attempt === 0) setCheckingMsg('Đang xác minh giấy tờ…');
+
     try {
       const data = await apiGet(`/api/v2/verify/${verificationId}/status`);
       if (!mountedRef.current) return;
-      // Check final_result first — document_only + passport completes after front
+
       if (data.final_result !== null && data.final_result !== undefined) {
         showFinalResult(data);
-      } else if (data.ocr_data && Object.keys(data.ocr_data).length > 0) {
-        setScreenIdx(SCREEN_IDX.live); // OCR done — proceed to live capture
-      } else {
-        setTimeout(() => pollFrontOCRForIdentity(attempt + 1), 2000);
+        return;
       }
+
+      if (data.status === 'AWAITING_LIVE') {
+        setScreenIdx(SCREEN_IDX.live);
+        return;
+      }
+
+      setTimeout(() => pollDocumentCompletion(attempt + 1), 2000);
     } catch {
-      if (mountedRef.current) setTimeout(() => pollFrontOCRForIdentity(attempt + 1), 2000);
-    }
-  };
-
-  // ── Step: Upload back document ─────────────────────────────────────────
-  const handleBackSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (backPreviewUrl) URL.revokeObjectURL(backPreviewUrl);
-    setBackFile(file);
-    setBackPreviewUrl(URL.createObjectURL(file));
-    setStepError(null);
-  };
-
-  const uploadBack = async () => {
-    if (!backFile || !verificationId || !token) return;
-    setIsProcessing(true);
-    setStepError(null);
-    try {
-      const fd = new FormData();
-      fd.append('document', backFile);
-      fd.append('document_type', documentType);
-      const res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/back-document`, {
-        method: 'POST', headers: { 'X-Handoff-Token': token }, body: fd,
-      });
-      if (!res.ok) {
-        const e = await res.json().catch(() => ({} as any));
-        // Already terminal (e.g. rejected in a previous step) — show the result
-        // screen with Try Again instead of a dead-end error (#53).
-        if ((res.status === 409 || ['failed', 'manual_review'].includes(e?.final_result))
-            && await showResultIfTerminal(verificationId)) {
-          return;
-        }
-        throw new Error(e.message || 'Upload failed');
-      }
-      if (!mountedRef.current) return;
-
-      // For document_only, the back-doc response may already include final_result
-      // (cross-validation auto-triggers and completes synchronously).
-      if (isDocumentOnly) {
-        const data = await res.json().catch(() => null);
-        if (data?.final_result) {
-          showFinalResult(data);
-          return;
-        }
-      }
-
-      setScreenIdx(SCREEN_IDX.checking); // Checking screen
-      pollCrossValidation(0);
-    } catch (err: any) {
-      if (mountedRef.current) setStepError(err.message);
-    } finally {
-      if (mountedRef.current) setIsProcessing(false);
-    }
-  };
-
-  // ── Poll cross-validation ──────────────────────────────────────────────
-  const pollCrossValidation = async (attempt: number) => {
-    if (!verificationId || !token || !mountedRef.current) return;
-    if (attempt >= 60) { setStepError('Validation timed out. Please try again.'); return; }
-
-    // Cycle checking messages
-    if (attempt === 0) setCheckingMsg('Verifying your document…');
-
-    try {
-      const data = await apiGet(`/api/v2/verify/${verificationId}/status`);
-      if (!mountedRef.current) return;
-      const isComplete = !!data.cross_validation_results || data.final_result !== null;
-      if (isComplete) {
-        if (data.final_result === 'failed') { showFinalResult(data); }
-        else if (isDocumentOnly) {
-          // document_only: cross-validation is final gate, skip live capture.
-          // If final_result is set, use it directly. Otherwise, infer from
-          // cross-validation results (defensive: covers stale backend builds).
-          if (data.final_result !== null) {
-            showFinalResult(data);
-          } else if (data.cross_validation_results) {
-            const hasCriticalFailure = data.cross_validation_results.has_critical_failure;
-            const verdict = data.cross_validation_results.verdict;
-            showFinalResult({
-              ...data,
-              final_result: hasCriticalFailure ? 'failed'
-                : verdict === 'REVIEW' ? 'manual_review'
-                : verdict === 'REJECT' ? 'failed'
-                : 'verified',
-            });
-          } else {
-            // Shouldn't reach here — backend should return cross_validation_results
-            // or final_result. Poll briefly in case of timing.
-            setScreenIdx(SCREEN_IDX.done);
-            waitForFinalResult(0);
-          }
-        }
-        else { setScreenIdx(SCREEN_IDX.live); } // Live photo
-      } else {
-        setTimeout(() => pollCrossValidation(attempt + 1), 2000);
-      }
-    } catch {
-      if (mountedRef.current) setTimeout(() => pollCrossValidation(attempt + 1), 2000);
+      if (mountedRef.current) setTimeout(() => pollDocumentCompletion(attempt + 1), 2000);
     }
   };
 
@@ -857,7 +724,10 @@ const MobileVerificationPage: React.FC = () => {
       const res = await fetch(`${API_BASE_URL}/api/v2/verify/${verificationId}/live-capture`, {
         method: 'POST', headers: { 'X-Handoff-Token': token }, body: fd,
       });
-      if (!res.ok) { const e = await res.json().catch(() => ({ message: 'Liveness check failed' })); throw new Error(e.message || 'Liveness check failed'); }
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({ message: 'Xác minh liveness thất bại trên máy chủ.' }));
+        throw new Error(e.message || e.rejection_detail || 'Xác minh liveness thất bại trên máy chủ.');
+      }
       if (!mountedRef.current) return;
 
       // The live-capture response includes final_result — use it directly if available
@@ -873,18 +743,13 @@ const MobileVerificationPage: React.FC = () => {
       }
     } catch (err: any) {
       if (mountedRef.current) {
-        setShowActiveLiveness(false);
-        setStepError(err.message);
+        // Keep Active Liveness active so backend_error is shown with Retry (no silent static-selfie fallback).
+        setStepError(err?.message || 'Không thể xác minh liveness với máy chủ. Vui lòng thử lại.');
       }
     } finally {
       if (mountedRef.current) setIsProcessing(false);
     }
   }, [verificationId, token]);
-
-  const handleActiveLivenessFallback = useCallback(() => {
-    setShowActiveLiveness(false);
-    setUseFallbackSelfie(true);
-  }, []);
 
   const uploadSelfie = async () => {
     if (!selfieFile || !verificationId || !token) return;
@@ -1076,8 +941,10 @@ const MobileVerificationPage: React.FC = () => {
       if (selfiePreviewUrl) URL.revokeObjectURL(selfiePreviewUrl);
       setFrontFile(null);
       setFrontPreviewUrl(null);
+      setFrontError(null);
       setBackFile(null);
       setBackPreviewUrl(null);
+      setBackError(null);
       setSelfieFile(null);
       setSelfiePreviewUrl(null);
       setFinalResult(null);
@@ -1132,8 +999,22 @@ const MobileVerificationPage: React.FC = () => {
   const finalizeAndExit = async (data: any) => {
     const status = data.final_result ?? data.status;
 
-    // Start redirect timer immediately (don't block on handoff PATCH retries)
-    if (redirectUrl) {
+    if (window.parent !== window) {
+      // Embedded inside an iframe: notify the parent window instead of redirecting
+      // so the host application is never loaded recursively inside the iframe.
+      window.parent.postMessage(
+        {
+          type: 'VERIFICATION_COMPLETE',
+          result: {
+            verification_id: data.verification_id,
+            status,
+            user_id: data.user_id,
+          },
+        },
+        '*',
+      );
+    } else if (redirectUrl) {
+      // Start redirect timer immediately (don't block on handoff PATCH retries)
       redirectTimerRef.current = setTimeout(() => {
         if (!mountedRef.current) return;
         window.location.href = buildRedirectUrl(redirectUrl, {
@@ -1166,7 +1047,7 @@ const MobileVerificationPage: React.FC = () => {
 
   // ─── Shared styles — v2 tokens ──────────────────────────────────────
   const shellStyle: React.CSSProperties = {
-    minHeight: '100dvh', width: '100%',
+    minHeight: embedMode ? 'auto' : '100dvh', width: '100%',
     background: 'var(--paper)',
     fontFamily: 'var(--sans)',
     color: 'var(--ink)',
@@ -1177,9 +1058,27 @@ const MobileVerificationPage: React.FC = () => {
 
   const screenStyle: React.CSSProperties = {
     flex: 1, display: 'flex', flexDirection: 'column',
-    padding: '0 24px 32px', overflow: 'hidden',
+    padding: embedMode ? '0 4px 16px' : '0 20px 32px', overflowY: 'auto',
     position: 'relative',
   };
+
+  const embedLightCss = embedMode && theme === 'light'
+    ? `:root, html[data-theme="light"] {
+        --paper: #ffffff;
+        --panel: #f8fafc;
+        --ink: #0f172a;
+        --mid: #475569;
+        --soft: #64748b;
+        --rule: #e2e8f0;
+        --rule-strong: #cbd5e1;
+        --accent: #1d4ed8;
+        --accent-ink: #1d4ed8;
+        --accent-soft: #eff6ff;
+        --flag: #dc2626;
+        --flag-soft: #fef2f2;
+      }
+      html, body { background: #ffffff !important; margin: 0; padding: 0; }`
+    : '';
 
   // ─── Loading state ────────────────────────────────────────────────────
   if (loading) {
@@ -1228,27 +1127,29 @@ const MobileVerificationPage: React.FC = () => {
   // ─── Verification flow ────────────────────────────────────────────────
   return (
     <div style={shellStyle}>
-      <style>{css}{brandingAccent && /^#[0-9a-fA-F]{6}$/.test(brandingAccent) ? `:root { --accent: ${brandingAccent}; --accent-ink: ${brandingAccent}; }` : ''}{pageConfig ? `:root, html[data-theme] { ${Object.entries(resolveThemeVars(pageConfig)).map(([k, v]) => `${k}: ${v};`).join(' ')} }` : ''}</style>
+      <style>{css}{embedLightCss}{brandingAccent && /^#[0-9a-fA-F]{6}$/.test(brandingAccent) ? `:root { --accent: ${brandingAccent}; --accent-ink: ${brandingAccent}; }` : ''}{pageConfig ? `:root, html[data-theme] { ${Object.entries(resolveThemeVars(pageConfig)).map(([k, v]) => `${k}: ${v};`).join(' ')} }` : ''}</style>
 
-      {/* Status bar */}
-      <div style={{
-        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-        padding: '16px 24px 10px',
-        fontFamily: 'var(--mono)', fontSize: 11,
-      }}>
-        <span style={{ color: 'var(--mid)' }}>
-          {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-        </span>
-        <span style={{ color: 'var(--accent)', letterSpacing: '0.1em', fontSize: 10, textTransform: 'uppercase' }}>
-          Secure Session
-        </span>
-        <span style={{ color: 'var(--mid)' }}>
-          {/* Signal dots */}
-          <span style={{ opacity: 1 }}>●</span>
-          <span style={{ opacity: 0.7 }}>●</span>
-          <span style={{ opacity: 0.4 }}>●</span>
-        </span>
-      </div>
+      {/* Status bar — hidden when embedded inside LocalBuddy */}
+      {!embedMode && (
+        <div style={{
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          padding: '16px 24px 10px',
+          fontFamily: 'var(--mono)', fontSize: 11,
+        }}>
+          <span style={{ color: 'var(--mid)' }}>
+            {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+          </span>
+          <span style={{ color: 'var(--accent)', letterSpacing: '0.1em', fontSize: 10, textTransform: 'uppercase' }}>
+            Secure Session
+          </span>
+          <span style={{ color: 'var(--mid)' }}>
+            {/* Signal dots */}
+            <span style={{ opacity: 1 }}>●</span>
+            <span style={{ opacity: 0.7 }}>●</span>
+            <span style={{ opacity: 0.4 }}>●</span>
+          </span>
+        </div>
+      )}
 
       {/* Branding logo — centered under the status bar */}
       {brandingLogo && (
@@ -1260,12 +1161,10 @@ const MobileVerificationPage: React.FC = () => {
       {/* Step progress */}
       <StepTracker
         activeIdx={
-          isAgeOnly ? (screenIdx >= 4 ? 1 : 0)
-          : (isIdentity || skipBack)
-            ? (isDocumentOnly
-              ? (screenIdx === 0 ? 0 : screenIdx === 2 ? 1 : 2)  // passport doc_only: Front→Checking→Complete
-              : (screenIdx === 0 ? 0 : screenIdx === 2 ? 1 : screenIdx === 3 ? 2 : 3))  // passport full: Front→Checking→Live→Complete
-          : isDocumentOnly ? (screenIdx >= 4 ? 3 : screenIdx)
+          isAgeOnly ? (screenIdx >= SCREEN_IDX.done ? 1 : 0)
+          : isDocumentOnly ? (screenIdx >= SCREEN_IDX.done ? 2 : screenIdx)
+          : screen === 'voice' ? 3
+          : screen === 'done' ? (voiceHasRecording ? 4 : 3)
           : screenIdx
         }
         labels={
@@ -1273,15 +1172,15 @@ const MobileVerificationPage: React.FC = () => {
           : (isIdentity || skipBack)
             ? (isDocumentOnly ? PASSPORT_DOC_ONLY_STEP_LABELS : IDENTITY_STEP_LABELS)
           : isDocumentOnly ? DOCUMENT_ONLY_STEP_LABELS
-          : screen === 'voice' || (screen === 'done' && screenIdx === SCREEN_IDX.done && voiceHasRecording) ? FULL_VOICE_STEP_LABELS
+          : screen === 'voice' || (screen === 'done' && voiceHasRecording) ? FULL_VOICE_STEP_LABELS
           : FULL_STEP_LABELS
         }
       />
 
       {/* Screen content */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', marginTop: 20 }}>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', marginTop: 16 }}>
 
-        {/* ── Screen 0: Front ID ──────────────────────────────────────── */}
+        {/* ── Screen 0: Unified Documents (Front + Back together) ──────── */}
         {screen === 'front' && (
           <div key="front" className="mv-fade-up" style={screenStyle}>
             <AmbientGlow />
@@ -1290,115 +1189,57 @@ const MobileVerificationPage: React.FC = () => {
               fontFamily: 'var(--mono)', fontSize: 10, fontWeight: 400,
               textTransform: 'uppercase', letterSpacing: '0.12em', color: 'var(--accent)',
               marginBottom: 8,
-            }}>{isAgeOnly ? 'Step 1 of 1 — Upload ID'
-              : isIdentity ? 'Step 1 of 4 — Front of ID'
-              : isDocumentOnly ? 'Step 1 of 4 — Front of ID'
-              : 'Step 1 of 5 — Front of ID'}</span>
+            }}>{isAgeOnly ? 'Bước 1/1 — Tải lên giấy tờ'
+              : isDocumentOnly ? 'Bước 1/3 — Tải lên giấy tờ'
+              : 'Bước 1/4 — Tải lên giấy tờ'}</span>
 
-            <h1 style={{ fontSize: 26, fontWeight: 700, lineHeight: 1.12, letterSpacing: '-0.025em', marginBottom: 8 }}>
-              {isAgeOnly ? <>Upload your ID<br />to verify your age</> : <>Scan the front<br />of your ID</>}
-            </h1>
-
-            <p style={{ fontSize: 13, fontWeight: 400, color: 'var(--mid)', lineHeight: 1.55, marginBottom: 16 }}>
+            <h1 style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.15, letterSpacing: '-0.02em', marginBottom: 6 }}>
               {isAgeOnly
-                ? `We'll check your date of birth to confirm you are ${ageThreshold ?? 18}+. No other data is stored.`
-                : 'Position your ID card and take a clear photo. Make sure all four corners are visible and the text is clear.'}
-            </p>
-
-            {/* Document type selector */}
-            <div style={{ marginBottom: 14 }}>
-              <select
-                value={documentType}
-                onChange={e => setDocumentType(e.target.value)}
-                style={{
-                  width: '100%', padding: '10px 14px',
-                  border: '1px solid var(--rule)', background: 'var(--panel)',
-                  color: 'var(--ink)', fontFamily: 'var(--mono)',
-                  fontSize: 12, outline: 'none',
-                }}
-              >
-                <option value="national_id">National ID</option>
-                <option value="passport">Passport</option>
-                <option value="drivers_license">Driver's License</option>
-              </select>
-            </div>
-
-            <TipBar text="Good lighting · No glare · Hold steady" />
-
-            <div style={{ marginTop: 12 }} />
-            <IDViewfinder variant="front" processing={isProcessing} processingLabel="READING FRONT" previewUrl={frontPreviewUrl} />
-
-            {/* Hidden file input (fallback when camera unsupported) */}
-            <input type="file" accept="image/*" capture="environment" id="mv-front-upload" style={{ display: 'none' }}
-              onChange={handleFrontSelect} />
-
-            {!frontFile ? (
-              <PrimaryBtn
-                onClick={() => cameraSupported ? openCamera('front') : document.getElementById('mv-front-upload')?.click()}
-                disabled={isProcessing}
-              >
-                Take Photo of Front
-              </PrimaryBtn>
-            ) : (
-              <PrimaryBtn onClick={uploadFront} disabled={isProcessing}>
-                {isProcessing ? 'Processing…' : 'Scan Front of ID'}
-              </PrimaryBtn>
-            )}
-
-            {stepError && (
-              <p style={{ marginTop: 10, fontSize: 12, color: 'var(--flag)', fontFamily: 'var(--mono)', textAlign: 'center' }}>
-                {stepError}
-              </p>
-            )}
-          </div>
-        )}
-
-        {/* ── Screen 1: Back ID ───────────────────────────────────────── */}
-        {screen === 'back' && (
-          <div key="back" className="mv-fade-up" style={screenStyle}>
-            <AmbientGlow />
-
-            <span style={{
-              fontFamily: 'var(--mono)', fontSize: 10,
-              textTransform: 'uppercase', letterSpacing: '0.12em', color: 'var(--accent)',
-              marginBottom: 8,
-            }}>{isDocumentOnly ? 'Step 2 of 4 — Back of ID' : 'Step 2 of 5 — Back of ID'}</span>
-
-            <h1 style={{ fontSize: 26, fontWeight: 700, lineHeight: 1.12, letterSpacing: '-0.025em', marginBottom: 8 }}>
-              Now flip it over<br />and scan the back
+                ? 'Tải lên giấy tờ để xác minh độ tuổi'
+                : requiresBackInput
+                  ? 'Chụp hoặc tải 2 mặt giấy tờ'
+                  : 'Chụp hoặc tải mặt trước giấy tờ'}
             </h1>
 
-            <p style={{ fontSize: 13, color: 'var(--mid)', lineHeight: 1.55, marginBottom: 16 }}>
-              Keep the same conditions — good lighting, flat surface. The barcode on the back must be fully visible.
+            <p style={{ fontSize: 12, fontWeight: 400, color: 'var(--mid)', lineHeight: 1.5, marginBottom: 12 }}>
+              {isAgeOnly
+                ? `Hệ thống chỉ kiểm tra ngày sinh để xác nhận bạn đủ ${ageThreshold ?? 18}+ tuổi.`
+                : requiresBackInput
+                  ? 'Chọn hoặc chụp cả mặt trước và mặt sau rõ nét, sau đó nhấn Xác minh giấy tờ.'
+                  : 'Chọn hoặc chụp trang thông tin rõ nét (chỉ cần 1 mặt).'}
             </p>
 
-            <TipBar text="Barcode must be unobstructed" />
-
+            <TipBar text="Đủ ánh sáng · Không lóa · Đủ 4 góc" />
             <div style={{ marginTop: 12 }} />
-            <IDViewfinder variant="back" processing={isProcessing} processingLabel="READING BARCODE" previewUrl={backPreviewUrl} />
 
-            {/* Hidden file input (fallback when camera unsupported) */}
-            <input type="file" accept="image/*" capture="environment" id="mv-back-upload" style={{ display: 'none' }}
-              onChange={handleBackSelect} />
-
-            {!backFile ? (
-              <PrimaryBtn
-                onClick={() => cameraSupported ? openCamera('back') : document.getElementById('mv-back-upload')?.click()}
-                disabled={isProcessing}
-              >
-                Take Photo of Back
-              </PrimaryBtn>
-            ) : (
-              <PrimaryBtn onClick={uploadBack} disabled={isProcessing}>
-                {isProcessing ? 'Processing…' : 'Scan Back of ID'}
-              </PrimaryBtn>
-            )}
-
-            {stepError && (
-              <p style={{ marginTop: 10, fontSize: 12, color: 'var(--flag)', fontFamily: 'var(--mono)', textAlign: 'center' }}>
-                {stepError}
-              </p>
-            )}
+            <DualDocumentUpload
+              documentType={documentType}
+              onDocumentTypeChange={(nextType) => {
+                setDocumentType(nextType);
+                setFrontError(null);
+                setBackError(null);
+                setStepError(null);
+              }}
+              allowedDocumentTypes={['national_id', 'passport', 'drivers_license']}
+              requiresBack={requiresBackInput}
+              frontFile={frontFile}
+              frontPreviewUrl={frontPreviewUrl}
+              frontError={frontError}
+              backFile={backFile}
+              backPreviewUrl={backPreviewUrl}
+              backError={backError}
+              onSelectFront={handleFrontSelectFile}
+              onRemoveFront={handleFrontRemove}
+              onSelectBack={handleBackSelectFile}
+              onRemoveBack={handleBackRemove}
+              onOpenCamera={openCamera}
+              cameraSupported={cameraSupported}
+              onSubmit={verifyDocuments}
+              isSubmitting={isProcessing}
+              submittingLabel="Đang kiểm tra & xác minh giấy tờ..."
+              generalError={stepError}
+              compact
+            />
           </div>
         )}
 
@@ -1457,37 +1298,41 @@ const MobileVerificationPage: React.FC = () => {
             <AmbientGlow />
 
             <span style={{
-              fontFamily: 'var(--mono)', fontSize: 10,
-              textTransform: 'uppercase', letterSpacing: '0.12em', color: 'var(--accent)',
-              marginBottom: 8,
-            }}>{(isIdentity || skipBack) ? 'Step 3 of 4 — Live Photo' : 'Step 4 of 5 — Live Photo'}</span>
+              fontFamily: 'var(--sans)', fontSize: 11, fontWeight: 700,
+              textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--accent)',
+              marginBottom: 6,
+            }}>Bước 3/4 — Xác thực khuôn mặt</span>
 
             {/* Active liveness (primary path) */}
             {!useFallbackSelfie && !selfieFile && !showSelfieCamera ? (
               <>
-                <h1 style={{ fontSize: 26, fontWeight: 700, lineHeight: 1.12, letterSpacing: '-0.025em', marginBottom: 8 }}>
-                  Liveness check
+                <h1 style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.2, letterSpacing: '-0.015em', marginBottom: 6 }}>
+                  Xác thực khuôn mặt (Active Liveness)
                 </h1>
 
-                <p style={{ fontSize: 13, color: 'var(--mid)', lineHeight: 1.55, marginBottom: 12 }}>
-                  Follow the on-screen instructions — look at the camera and turn your head when prompted.
+                <p style={{ fontSize: 13, color: 'var(--mid)', lineHeight: 1.5, marginBottom: 12 }}>
+                  Nhìn thẳng vào camera và quay đầu nhẹ theo hướng dẫn để xác nhận bạn là người thật.
                 </p>
 
                 {!showActiveLiveness ? (
                   <>
-                    <TipBar text="Remove glasses · Face well-lit · No hat" />
+                    <TipBar text="Tháo kính râm · Đủ ánh sáng · Không đội mũ" />
                     <div style={{ marginTop: 14 }} />
                     <PrimaryBtn onClick={() => setShowActiveLiveness(true)} disabled={isProcessing}>
-                      Start Liveness Check
+                      Bắt đầu xác thực khuôn mặt
                     </PrimaryBtn>
                   </>
                 ) : (
-                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
                     <ActiveLivenessCapture
                       onComplete={handleActiveLivenessComplete}
-                      onCancel={() => setShowActiveLiveness(false)}
-                      onFallback={handleActiveLivenessFallback}
+                      onCancel={() => {
+                        setShowActiveLiveness(false);
+                        setStepError(null);
+                      }}
                       isProcessing={isProcessing}
+                      serverError={stepError}
+                      onClearServerError={() => setStepError(null)}
                     />
                   </div>
                 )}
@@ -1702,8 +1547,10 @@ const MobileVerificationPage: React.FC = () => {
                     </h1>
 
                     <p style={{ fontSize: 13, color: 'var(--mid)', lineHeight: 1.55, marginBottom: 24 }}>
-                      {redirectUrl
+                      {!isEmbedded && redirectUrl
                         ? 'Verification complete. Redirecting you back…'
+                        : isEmbedded
+                        ? 'Verification complete. Updating your status…'
                         : isAgeOnly
                         ? 'Your age has been verified. You can close this tab and return to your desktop.'
                         : isDocumentOnly
@@ -1737,7 +1584,7 @@ const MobileVerificationPage: React.FC = () => {
                       </p>
                     )}
 
-                    {redirectUrl && (
+                    {!isEmbedded && redirectUrl && (
                       <p style={{ marginTop: 16, fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--mid)', letterSpacing: '0.04em' }}>
                         Redirecting in 3 seconds…
                       </p>
@@ -1816,7 +1663,7 @@ const MobileVerificationPage: React.FC = () => {
                     </p>
                   )}
 
-                  {redirectUrl && (
+                  {!isEmbedded && redirectUrl && (
                     <p style={{ marginTop: 16, fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--mid)', letterSpacing: '0.04em' }}>
                       Redirecting in 3 seconds…
                     </p>

@@ -23,6 +23,4 @@ const kycInitializeLimiter = rateLimit({
 router.post("/me/kyc/initialize", protect, kycInitializeLimiter, kycController.initialize);
 router.get("/me/kyc/status", protect, kycController.getStatus);
 
-router.patch("/me/kyc-demo/complete", protect, userController.completeDemoKyc);
-
 module.exports = router;

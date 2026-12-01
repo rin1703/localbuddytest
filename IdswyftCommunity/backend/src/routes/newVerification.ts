@@ -73,6 +73,7 @@ import { loadActiveRulesForDeveloper, evaluateRules } from '@/services/complianc
 import type { ComplianceContext } from '@/services/complianceEngine.js';
 import { generateVoiceChallenge, verifyChallengeTranscription } from '@/verification/voice/challengeGenerator.js';
 import { computeVoiceMatch } from '@/verification/voice/voiceMatchService.js';
+import { checkPairedDocumentsQuality } from '@/services/pairedDocumentQuality.js';
 
 const router = express.Router();
 
@@ -1666,6 +1667,456 @@ router.post('/:verification_id/back-document',
     fireWebhooksIfTerminal(
       verification_id, (req as any).developer.id, verification.user_id,
       state, mapped, isSandbox, (req as any).apiKey?.id
+    );
+  })
+);
+
+// ─── Paired Document Upload (Front + Back in one request, sequential pipeline) ──
+router.post('/:verification_id/documents',
+  authenticateAPIKeyOrHandoff,
+  idempotencyMiddleware,
+  verificationRateLimit,
+  upload.fields([
+    { name: 'frontDocument', maxCount: 1 },
+    { name: 'backDocument', maxCount: 1 },
+  ]),
+  [
+    param('verification_id').isUUID().withMessage('Invalid verification ID'),
+    body('document_type').optional().isIn(['passport', 'drivers_license', 'national_id', 'other', 'auto']).withMessage('Invalid document type'),
+    body('issuing_country').optional().isLength({ min: 2, max: 2 }).isAlpha().withMessage('Issuing country must be a 2-letter ISO code'),
+  ],
+  validate,
+  catchAsync(async (req: Request, res: Response) => {
+    const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
+    const frontFile = files.frontDocument?.[0];
+    const backFile = files.backDocument?.[0];
+
+    const { verification_id } = req.params;
+    const { document_type = 'auto', issuing_country } = req.body;
+    const verification = await requireOwnedVerification(req, verification_id);
+    await recordApplicantIp(req, verification_id);
+    const isSandbox = (verification as any).is_sandbox || false;
+    const source: VerificationSource = (verification as any).source || 'api';
+    const developerId = (req as any).developer.id;
+
+    const { data: vrRow } = await supabase
+      .from('verification_requests')
+      .select('verification_mode, age_threshold, addons')
+      .eq('id', verification_id)
+      .single();
+    const vrMode = (vrRow?.verification_mode as VerificationMode) || 'full';
+    let flow = FLOW_PRESETS[vrMode] ?? INLINE_FLOW_FALLBACKS[vrMode] ?? FLOW_PRESETS.full;
+    const isAgeOnly = vrMode === 'age_only';
+    const ageThreshold = vrRow?.age_threshold ?? 18;
+    const complianceForceReview = (vrRow?.addons as any)?.compliance_force_manual_review === true;
+
+    // Single-sided check: passports, age_only, and identity modes only require front.
+    const requiresBackInput = flow.requiresBack && document_type !== 'passport';
+
+    const missingErrors: { front?: string; back?: string } = {};
+    if (!frontFile) missingErrors.front = 'Vui lòng chọn hoặc chụp ảnh mặt trước giấy tờ.';
+    if (requiresBackInput && !backFile) missingErrors.back = 'Vui lòng chọn hoặc chụp đầy đủ ảnh mặt sau giấy tờ.';
+    if (Object.keys(missingErrors).length > 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'DOCUMENT_QUALITY_FAILED',
+        side_errors: missingErrors,
+        message: missingErrors.front || missingErrors.back || 'Thiếu ảnh giấy tờ.',
+      });
+    }
+
+    const earlyState = await loadSessionState(verification_id);
+
+    // Guard: already hard-rejected -> return structured 409 so client can offer Try Again
+    if (earlyState?.current_step === VerificationStatus.HARD_REJECTED) {
+      const mapped = mapStatusForResponse(earlyState, flow);
+      return res.status(409).json({
+        success: false,
+        verification_id,
+        status: mapped.status,
+        current_step: mapped.current_step,
+        final_result: mapped.final_result,
+        rejection_reason: earlyState.rejection_reason,
+        rejection_detail: earlyState.rejection_detail,
+        message: 'Verification was already rejected in a previous step. Please restart verification.',
+      });
+    }
+
+    // Guard: in-flight concurrent request on the same session
+    if (
+      earlyState?.current_step === VerificationStatus.FRONT_PROCESSING ||
+      earlyState?.current_step === VerificationStatus.BACK_PROCESSING
+    ) {
+      return res.status(409).json({
+        success: false,
+        code: 'PROCESSING_IN_PROGRESS',
+        verification_id,
+        message: 'Hệ thống đang xử lý giấy tờ. Vui lòng chờ giây lát.',
+      });
+    }
+
+    // Idempotent guard: both document steps already completed (e.g. network retry after response lost)
+    if (
+      earlyState &&
+      earlyState.current_step !== VerificationStatus.AWAITING_FRONT &&
+      earlyState.current_step !== VerificationStatus.AWAITING_BACK
+    ) {
+      const cachedFlow = applyPassportOverride(
+        flow,
+        earlyState.front_extraction?.ocr?.detected_document_type as string | undefined,
+      );
+      const cached = buildVerificationResponse({
+        verificationId: verification_id,
+        state: earlyState,
+        verification: {
+          status: (verification as any).status,
+          verification_mode: vrMode,
+          is_sandbox: isSandbox,
+          addons: vrRow?.addons,
+        },
+        riskScore: null,
+        flow: cachedFlow,
+      });
+      logger.info('Paired documents idempotent retry — returning cached result', {
+        verification_id,
+        current_step: earlyState.current_step,
+      });
+      return res.status(200).json({ ...cached, idempotent_retry: true });
+    }
+
+    // Pre-validate BOTH images BEFORE mutating session state so a quality/format
+    // error on either side can be corrected locally without burning the session.
+    const needsFrontProcessing = !earlyState || earlyState.current_step === VerificationStatus.AWAITING_FRONT;
+    const qualityCheck = await checkPairedDocumentsQuality(
+      frontFile!.buffer,
+      requiresBackInput ? backFile!.buffer : null,
+    );
+
+    if (!qualityCheck.valid) {
+      // If front already passed on an earlier partial attempt, only surface back errors
+      const sideErrors = needsFrontProcessing
+        ? qualityCheck.side_errors
+        : (qualityCheck.side_errors.back ? { back: qualityCheck.side_errors.back } : {});
+
+      if (Object.keys(sideErrors).length > 0) {
+        return res.status(400).json({
+          success: false,
+          code: 'DOCUMENT_QUALITY_FAILED',
+          side_errors: sideErrors,
+          message: sideErrors.front || sideErrors.back || 'Ảnh giấy tờ chưa đạt chất lượng yêu cầu.',
+        });
+      }
+    }
+
+    // ── Phase A: Sequential Front Processing (runs strictly BEFORE Back) ──────
+    let session = await hydrateSession(verification_id, isSandbox, developerId);
+    let frontDocumentId: string | undefined;
+    let dedupFlags: DuplicateFlag[] = [];
+    let dedupBlocked = false;
+    let dedupAction: string | null = null;
+    let ageVerification: AgeVerificationResult | undefined;
+
+    if (needsFrontProcessing) {
+      const frontPath = await storageService.storeDocument(
+        frontFile!.buffer,
+        frontFile!.originalname || 'front_document.jpg',
+        frontFile!.mimetype,
+        verification_id,
+        source,
+      );
+
+      const frontDoc = await verificationService.createDocument({
+        verification_request_id: verification_id,
+        file_path: frontPath,
+        file_name: frontFile!.originalname || 'front_document.jpg',
+        file_size: frontFile!.size,
+        mime_type: frontFile!.mimetype,
+        document_type,
+      });
+      frontDocumentId = frontDoc.id;
+
+      await verificationService.updateVerificationRequest(verification_id, {
+        document_id: frontDoc.id,
+      } as any);
+
+      const resolvedCountry = issuing_country?.toUpperCase()
+        || earlyState?.issuing_country
+        || (verification as any).issuing_country
+        || undefined;
+      const llmConfig = await getDeveloperLLMConfig(developerId);
+
+      const frontResult = engineClient.isEnabled()
+        ? await engineClient.extractFront(frontFile!.buffer, {
+            documentId: frontDoc.id,
+            documentType: document_type,
+            issuingCountry: resolvedCountry,
+            verificationId: verification_id,
+            llmConfig,
+          })
+        : await extractFrontDocument(frontPath, frontDoc.id, document_type, resolvedCountry, verification_id, llmConfig, frontFile!.buffer);
+
+      const normalizedCountry = resolvedCountry?.toUpperCase();
+      const canContainVietnameseCitizenIdQr = !normalizedCountry
+        || ['VN', 'VNM', 'VIETNAM'].includes(normalizedCountry);
+      if (canContainVietnameseCitizenIdQr && !frontResult.qr_payload) {
+        frontResult.qr_payload = await barcodeService.scanVietnameseCitizenIdQrFromBuffer(frontFile!.buffer) || undefined;
+      }
+
+      const resolvedDocType = frontResult.ocr?.detected_document_type;
+      if (document_type === 'auto' && resolvedDocType) {
+        verificationService.updateDocument(frontDoc.id, { document_type: resolvedDocType } as any).catch(() => {});
+      }
+
+      if (source === 'demo') {
+        storageService.deleteFile(frontPath).catch(err =>
+          logger.warn('Ephemeral cleanup failed (front)', { documentPath: frontPath, error: err }),
+        );
+        verificationService.updateDocument(frontDoc.id, { file_path: null } as any).catch(() => {});
+      }
+
+      (session as any).deps.extractFront = async () => frontResult;
+      let frontStepResult;
+      if (isAgeOnly) {
+        const ageResult = await session.submitFrontAgeOnly(frontFile!.buffer, ageThreshold);
+        frontStepResult = ageResult;
+        ageVerification = ageResult.age_verification;
+      } else {
+        frontStepResult = await session.submitFront(frontFile!.buffer);
+      }
+
+      await saveSessionState(verification_id, session.getState());
+      recordStepTimestamp(verification_id, 'front');
+
+      if (frontStepResult.passed && !isSandbox) {
+        try {
+          const dedupSettings = await getDedupSettings(developerId);
+          dedupAction = dedupSettings.action;
+          if (dedupSettings.enabled) {
+            const docHash = await computeDocumentPHash(frontFile!.buffer);
+            const docFlags = await runDedupCheck(developerId, verification_id, 'document_phash', docHash);
+            dedupFlags.push(...docFlags);
+
+            const faceEmbedding = session.getState().front_extraction?.face_embedding;
+            if (faceEmbedding && Array.isArray(faceEmbedding) && faceEmbedding.length === 128) {
+              const faceHash = computeFaceLSH(faceEmbedding);
+              const faceFlags = await runDedupCheck(developerId, verification_id, 'face_lsh', faceHash);
+              dedupFlags.push(...faceFlags);
+            }
+            if (dedupFlags.length > 0 && dedupSettings.action === 'block') {
+              dedupBlocked = true;
+            }
+          }
+        } catch (err) {
+          logger.warn('Duplicate detection failed (non-blocking)', {
+            verification_id, error: err instanceof Error ? err.message : 'Unknown',
+          });
+        }
+      }
+
+      const frontState = session.getState();
+      flow = session.getFlow() as FlowConfig;
+
+      if (dedupFlags.length > 0 && !dedupBlocked && dedupAction === 'review') {
+        await supabase.from('verification_requests').update({
+          manual_review_reason: `Duplicate detected: ${dedupFlags.length} match(es) found`,
+        }).eq('id', verification_id);
+      }
+
+      // Stop here if front failed, was blocked, is age_only, or back is not required (e.g. passport/identity)
+      if (dedupBlocked || !frontStepResult.passed || isAgeOnly || !flow.requiresBack) {
+        let dbStatus: string;
+        if (dedupBlocked) {
+          dbStatus = 'failed';
+        } else if (isAgeOnly) {
+          const ageRes = frontState.current_step === VerificationStatus.COMPLETE ? 'verified' : 'failed';
+          dbStatus = (ageRes === 'verified' && (complianceForceReview || dedupFlags.length > 0))
+            ? 'manual_review' : ageRes;
+        } else if (flow.preset === 'document_only' && frontState.current_step === VerificationStatus.COMPLETE) {
+          dbStatus = complianceForceReview ? 'manual_review' : 'verified';
+        } else {
+          dbStatus = frontStepResult.passed ? 'processing' : 'failed';
+        }
+
+        await verificationService.updateVerificationRequest(verification_id, {
+          status: dbStatus,
+          ...(dedupBlocked && { failure_reason: 'Duplicate document or face detected' }),
+          ...(frontState.current_step === VerificationStatus.COMPLETE && {
+            processing_completed_at: new Date().toISOString(),
+          }),
+        } as any);
+
+        const mapped = mapStatusForResponse(frontState, flow);
+        const ocrResult = frontState.front_extraction?.ocr;
+
+        res.json({
+          success: true,
+          verification_id,
+          verification_mode: vrMode,
+          status: mapped.status,
+          current_step: mapped.current_step,
+          total_steps: mapped.total_steps,
+          document_id: frontDocumentId,
+          ocr_data: isAgeOnly ? undefined : (ocrResult ?? null),
+          detected_document_type: ocrResult?.detected_document_type || (document_type !== 'auto' ? document_type : undefined),
+          rejection_reason: frontState.rejection_reason,
+          rejection_detail: frontState.rejection_detail,
+          ...(!frontStepResult.passed && {
+            side_errors: {
+              front: frontStepResult.user_message || 'Không thể đọc thông tin từ ảnh mặt trước. Vui lòng chụp lại rõ nét.',
+            },
+          }),
+          ...(ageVerification && { age_verification: ageVerification }),
+          ...(mapped.final_result && { final_result: mapped.final_result }),
+          ...(dedupBlocked && { final_result: 'failed' }),
+          ...(dedupFlags.length > 0 && { duplicate_flags: dedupFlags }),
+          requires_back: flow.requiresBack,
+          message: dedupBlocked
+            ? 'Verification blocked: duplicate document or face detected'
+            : !frontStepResult.passed
+              ? frontStepResult.user_message || 'Front document processing failed'
+              : frontState.current_step === VerificationStatus.AWAITING_LIVE
+                ? 'Front document processed successfully - ready for live capture'
+                : 'Verification complete',
+        });
+
+        broadcastStatusChange(
+          verification_id, mapped.status, mapped.current_step,
+          mapped.final_result, frontState.rejection_reason,
+        ).catch(() => {});
+        fireWebhookEvent(
+          'verification.document_processed',
+          verification_id, developerId, verification.user_id,
+          frontState, isSandbox, (req as any).apiKey?.id,
+        );
+        autoVaultIfEnabled(verification_id, developerId, frontState, mapped.final_result);
+        fireWebhooksIfTerminal(
+          verification_id, developerId, verification.user_id,
+          frontState, mapped, isSandbox, (req as any).apiKey?.id,
+        );
+        return;
+      }
+    }
+
+    // ── Phase B: Sequential Back Processing + Cross-Validation ────────────────
+    if (!backFile) {
+      return res.status(400).json({
+        success: false,
+        code: 'DOCUMENT_QUALITY_FAILED',
+        side_errors: { back: 'Vui lòng chọn hoặc chụp ảnh mặt sau giấy tờ.' },
+        message: 'Back document is required for this document type.',
+      });
+    }
+
+    const backPath = await storageService.storeDocument(
+      backFile.buffer,
+      backFile.originalname || 'back_document.jpg',
+      backFile.mimetype,
+      verification_id,
+      source,
+    );
+
+    const backDoc = await verificationService.createDocument({
+      verification_request_id: verification_id,
+      file_path: backPath,
+      file_name: backFile.originalname || 'back_document.jpg',
+      file_size: backFile.size,
+      mime_type: backFile.mimetype,
+      document_type,
+    });
+
+    const backResult = engineClient.isEnabled()
+      ? await engineClient.extractBack(backFile.buffer)
+      : await extractBackDocument(backPath);
+
+    if (source === 'demo') {
+      storageService.deleteFile(backPath).catch(err =>
+        logger.warn('Ephemeral cleanup failed (back)', { documentPath: backPath, error: err }),
+      );
+      verificationService.updateDocument(backDoc.id, { file_path: null } as any).catch(() => {});
+    }
+
+    // Re-hydrate to guarantee exact persisted state before Gate 2 + Gate 3
+    session = await hydrateSession(verification_id, isSandbox, developerId);
+    flow = session.getFlow() as FlowConfig;
+    (session as any).deps.extractBack = async () => backResult;
+
+    const backStepResult = await session.submitBack(backFile.buffer);
+    await saveSessionState(verification_id, session.getState());
+    recordStepTimestamp(verification_id, 'back');
+
+    const finalState = session.getState();
+    let dbStatus: string;
+    if (flow.preset === 'document_only' && finalState.current_step === VerificationStatus.COMPLETE) {
+      const crossValVerdict = finalState.cross_validation?.verdict;
+      const docOnlyResult = crossValVerdict === 'REVIEW' ? 'manual_review'
+        : crossValVerdict === 'REJECT' ? 'failed'
+        : 'verified';
+      dbStatus = (docOnlyResult === 'verified' && complianceForceReview) ? 'manual_review' : docOnlyResult;
+      await verificationService.updateVerificationRequest(verification_id, {
+        status: dbStatus,
+        cross_validation_score: finalState.cross_validation?.overall_score ?? null,
+        processing_completed_at: new Date().toISOString(),
+      } as any);
+    } else {
+      dbStatus = backStepResult.passed ? 'processing' : 'failed';
+      await verificationService.updateVerificationRequest(verification_id, {
+        status: dbStatus,
+      } as any);
+    }
+
+    logVerificationEvent('paired_documents_processed', verification_id, {
+      frontDocumentId,
+      backDocumentId: backDoc.id,
+      status: finalState.current_step,
+      verification_mode: vrMode,
+    });
+
+    const mapped = mapStatusForResponse(finalState, flow);
+    const nextMsg = !backStepResult.passed
+      ? backStepResult.user_message || 'Back document processing failed'
+      : flow.afterCrossVal === 'COMPLETE'
+        ? 'Document verification complete'
+        : 'Documents verified successfully - ready for live capture';
+
+    res.json({
+      success: true,
+      verification_id,
+      verification_mode: vrMode,
+      status: mapped.status,
+      current_step: mapped.current_step,
+      total_steps: mapped.total_steps,
+      document_id: backDoc.id,
+      ocr_data: finalState.front_extraction?.ocr ?? null,
+      barcode_data: finalState.back_extraction?.qr_payload ?? null,
+      barcode_extraction_failed: !finalState.back_extraction?.qr_payload,
+      documents_match: finalState.cross_validation ? !finalState.cross_validation.has_critical_failure : null,
+      cross_validation_results: finalState.cross_validation ?? null,
+      rejection_reason: finalState.rejection_reason,
+      rejection_detail: finalState.rejection_detail,
+      failure_reason: finalState.rejection_detail,
+      ...(!backStepResult.passed && {
+        side_errors: {
+          back: backStepResult.user_message || 'Không thể xác minh mặt sau giấy tờ. Vui lòng chụp lại rõ nét.',
+        },
+      }),
+      ...(mapped.final_result && { final_result: mapped.final_result }),
+      requires_back: flow.requiresBack,
+      message: nextMsg,
+    });
+
+    broadcastStatusChange(
+      verification_id, mapped.status, mapped.current_step,
+      mapped.final_result, finalState.rejection_reason,
+    ).catch(() => {});
+    fireWebhookEvent(
+      'verification.document_processed',
+      verification_id, developerId, verification.user_id,
+      finalState, isSandbox, (req as any).apiKey?.id,
+    );
+    autoVaultIfEnabled(verification_id, developerId, finalState, mapped.final_result);
+    fireWebhooksIfTerminal(
+      verification_id, developerId, verification.user_id,
+      finalState, mapped, isSandbox, (req as any).apiKey?.id,
     );
   })
 );

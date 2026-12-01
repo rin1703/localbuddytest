@@ -8,9 +8,17 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "LocalBuddy cần quyền camera để xác minh danh tính eKYC.",
+        "NSMicrophoneUsageDescription": "LocalBuddy cần quyền micro nếu bước xác minh danh tính yêu cầu.",
+        "NSPhotoLibraryUsageDescription": "LocalBuddy cần quyền thư viện ảnh để tải ảnh hồ sơ hoặc giấy tờ xác minh."
+      }
     },
     "android": {
+      "permissions": [
+        "android.permission.CAMERA"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",

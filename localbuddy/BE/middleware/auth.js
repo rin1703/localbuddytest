@@ -5,7 +5,6 @@ function isOnboardingRoute(req) {
   const route = `${req.baseUrl || ""}${req.path || ""}`.replace(/\/+$/, "");
   return (
     (route === "/api/users/me" && ["GET", "PATCH"].includes(req.method)) ||
-    (route === "/api/users/me/kyc-demo/complete" && req.method === "PATCH") ||
     (route === "/api/users/me/kyc/initialize" && req.method === "POST") ||
     (route === "/api/users/me/kyc/status" && req.method === "GET") ||
     (route === "/api/users/me/buddy-profile" && req.method === "GET")

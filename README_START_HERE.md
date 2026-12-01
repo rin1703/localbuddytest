@@ -32,12 +32,20 @@ IDSWYFT_REQUIRE_TRAVELER_KYC=false
 - For an Android emulator, use `IDSWYFT_FRONTEND_URL=http://10.0.2.2`.
 - Never put `IDSWYFT_API_KEY` in `FE/.env`, `LocalBuddyMobile/.env`, source code or Git.
 
+## Embedded iframe architecture & `frame-ancestors`
+
+- LocalBuddy embeds the Idswyft hosted verification flow directly inside an `<iframe>` on `/local-safety-ekyc` (`embed=true&theme=light`, `allow="camera; microphone; fullscreen"`), instead of redirecting users away from LocalBuddy.
+- On completion (both desktop and mobile flows), Idswyft notifies the parent window via `postMessage({ type: 'VERIFICATION_COMPLETE', result })`. LocalBuddy validates `event.origin` and uses it solely to trigger `GET /api/users/me/kyc/status` on its own backend (the backend remains the single source of truth). A 15-second polling fallback runs while `Pending`.
+- `IdswyftCommunity/frontend/nginx.conf` omits `X-Frame-Options: SAMEORIGIN` and sets CSP `frame-ancestors 'self' ${LOCALBUDDY_ORIGINS}`. Set `LOCALBUDDY_ORIGINS` (space-separated origins) when starting the Idswyft frontend container:
+  - Local dev default: `LOCALBUDDY_ORIGINS=http://localhost:5173`
+  - Production example: `LOCALBUDDY_ORIGINS=https://localbuddy.example.com`
+
 ## Run Website
 
 Terminal 1:
 
 ```powershell
-cd LocalBuddy/BE
+cd localbuddy/BE
 npm install
 npm run dev
 ```
@@ -45,32 +53,34 @@ npm run dev
 Terminal 2:
 
 ```powershell
-cd LocalBuddy/FE
+cd localbuddy/FE
 npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. The Idswyft Docker service must be reachable at `http://localhost`.
+Open `http://localhost:5173`. Ensure Idswyft is built/started with `LOCALBUDDY_ORIGINS` including `http://localhost:5173`.
 
 ## Run LocalBuddyMobile
 
-The supplied app is an Expo WebView wrapper around the same responsive Website, so the same eKYC page and translations are used by both platforms. The mobile wrapper requests native camera permission only after the user accepts eKYC consent and starts verification.
+The supplied app is an Expo WebView wrapper around the same responsive Website, so the same embedded iframe eKYC page and translations are used by both platforms. The mobile wrapper enables inline media playback/capture permissions and handles the `LOCALBUDDY_EKYC_CAMERA_PERMISSION` message bridge after the user accepts eKYC consent.
 
-Copy `LocalBuddy/LocalBuddyMobile/.env.example` to `LocalBuddy/LocalBuddyMobile/.env` and choose the correct URL:
+> **Camera requires HTTPS on physical phones:** Mobile browsers and WebViews block `getUserMedia()` on plain `http://<LAN_IP>` origins. To test camera capture inside the eKYC iframe on a physical Android/iOS phone, expose **both** LocalBuddy FE (`5173`) and Idswyft through HTTPS tunnels (such as `cloudflared` or `ngrok`), and add the HTTPS FE tunnel origin to `LOCALBUDDY_ORIGINS` (Idswyft CSP `frame-ancestors`) and `CLIENT_URL` (LocalBuddy BE).
 
-- Android emulator: `EXPO_PUBLIC_WEB_URL=http://10.0.2.2:5173`
-- Physical phone on same Wi-Fi: `EXPO_PUBLIC_WEB_URL=http://<LAPTOP_LAN_IP>:5173`
+Copy `localbuddy/LocalBuddyMobile/.env.example` to `localbuddy/LocalBuddyMobile/.env` and choose the correct URL:
+
+- Android emulator (UI check only): `EXPO_PUBLIC_WEB_URL=http://10.0.2.2:5173`
+- Physical phone with live camera eKYC: `EXPO_PUBLIC_WEB_URL=https://<your-fe-tunnel-domain>`
 - Production: deployed HTTPS LocalBuddy Website URL.
 
 Then run:
 
 ```powershell
-cd LocalBuddy/LocalBuddyMobile
+cd localbuddy/LocalBuddyMobile
 npm install
 npx expo start -c
 ```
 
-For physical phone testing, ensure Windows Firewall allows the required ports on a trusted private network: LocalBuddy FE `5173`, LocalBuddy BE `3001`, and Idswyft `80`.
+Because `LocalBuddyMobile/app.json` declares native Android/iOS camera permissions, rebuild the native app (`npx expo prebuild` / EAS Build) when testing outside Expo Go.
 
 ## Verification policy
 

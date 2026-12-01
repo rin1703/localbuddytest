@@ -16,4 +16,9 @@ test("registers the Idswyft eKYC initialization and status endpoints", () => {
   assert.ok(routes.some(({ path, methods }) =>
     path === "/me/kyc/status" && methods.get,
   ));
+  assert.equal(
+    routes.some(({ path }) => path === "/me/kyc-demo/complete"),
+    false,
+    "legacy demo eKYC bypass endpoint must not be registered",
+  );
 });

@@ -126,6 +126,9 @@ services:
       - "com.centurylinklabs.watchtower.enable=true"
     depends_on:
       - api
+    environment:
+      # Space-separated origins allowed to embed Idswyft in an iframe (production example: https://localbuddy.example.com)
+      LOCALBUDDY_ORIGINS: "${LOCALBUDDY_ORIGINS:-http://localhost:5173}"
     ports:
       - "8089:8080"
 
